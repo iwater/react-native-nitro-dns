@@ -201,7 +201,14 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
         if (typeof callback === 'function') cb = callback;
     }
 
-    const family = opts.family || 0;
+    const family = opts.family ?? 0;
+    if (family !== 0 && family !== 4 && family !== 6) {
+        const err: any = new TypeError(
+            `The property 'options.family' must be one of: 0, 4, 6. Received ${_inspect(family)}`
+        );
+        err.code = 'ERR_INVALID_ARG_VALUE';
+        throw err;
+    }
 
     // Match Node.js lib/dns.js: IP literals bypass DNS resolution and return immediately
     const ipFamily = _isIP(hostname);
@@ -304,24 +311,51 @@ export function lookupService(address: string, port: number, callback: (err: Err
 // --------------------------------------------------------------------------
 // Resolver Class
 // --------------------------------------------------------------------------
+let _globalServersOverride: string[] | null = null;
+
+class QueryReqWrap {}
+
+const RRTYPE_SYSCALL: Record<string, string> = {
+    A: 'queryA',
+    AAAA: 'queryAaaa',
+    ANY: 'queryAny',
+    CNAME: 'queryCname',
+    MX: 'queryMx',
+    NAPTR: 'queryNaptr',
+    NS: 'queryNs',
+    PTR: 'queryPtr',
+    SOA: 'querySoa',
+    SRV: 'querySrv',
+    TXT: 'queryTxt',
+    CAA: 'queryCaa',
+    TLSA: 'queryTlsa',
+};
+
 export class Resolver {
     private _nitroResolver: NitroResolver;
+    private _options: Record<string, any> = {};
+    private _customServers: string[] | null = null;
 
     constructor() {
         const options: { servers?: string[], timeout?: number, tries?: number, maxTimeout?: number, cacheSize?: number } | undefined = arguments[0];
+        this._nitroResolver = this._buildResolver(options);
+    }
+
+    private _buildResolver(options?: any): NitroResolver {
         let configJson: string | undefined = undefined;
         if (typeof options === 'object' && options !== null) {
             const config: any = {};
-            if (Array.isArray(options.servers)) config.servers = options.servers;
-            if (options.timeout !== undefined) config.timeout = options.timeout; // -1 or >0
-            if (options.tries !== undefined) config.attempts = options.tries;
-            if (options.maxTimeout !== undefined) config.maxTimeout = options.maxTimeout;
-            if (options.cacheSize !== undefined) config.cacheSize = options.cacheSize;
+            if (Array.isArray(options.servers) && options.servers.length > 0) config.servers = options.servers;
+            if (typeof options.timeout === 'number' && Number.isFinite(options.timeout)) config.timeout = options.timeout;
+            if (typeof options.tries === 'number' && Number.isFinite(options.tries)) config.attempts = options.tries;
+            if (typeof options.maxTimeout === 'number' && Number.isFinite(options.maxTimeout)) config.maxTimeout = options.maxTimeout;
+            if (typeof options.cacheSize === 'number' && Number.isFinite(options.cacheSize)) config.cacheSize = options.cacheSize;
+            this._options = config;
             if (Object.keys(config).length > 0) {
                 configJson = JSON.stringify(config);
             }
         }
-        this._nitroResolver = NitroDnsModule.createResolver(configJson);
+        return NitroDnsModule.createResolver(configJson);
     }
 
     cancel(): void {
@@ -329,51 +363,86 @@ export class Resolver {
     }
 
     getServers(): string[] {
+        if (this._customServers !== null) return [...this._customServers];
         return _formatServerList(JSON.parse(this._nitroResolver.getServers()));
     }
 
     setServers(servers: string[]): void {
         const validated = _validateServers(servers);
-        this._nitroResolver.setServers(JSON.stringify(validated));
+        this._customServers = [...validated];
+        if (validated.length === 0) {
+            return;
+        }
+        try {
+            this._nitroResolver.setServers(JSON.stringify(validated));
+        } catch {
+            this._nitroResolver = this._buildResolver({ ...this._options, servers: validated });
+        }
     }
 
     setLocalAddress(ipv4?: string, ipv6?: string): void {
-        this._nitroResolver.setLocalAddress(ipv4 || '0.0.0.0', ipv6 || '::0');
+        if (typeof ipv4 !== 'string') {
+            const err: any = new TypeError(`The "ipv4" argument must be of type string. Received ${ipv4 === undefined ? 'undefined' : typeof ipv4}`);
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+        }
+        if (_isIP(ipv4) !== 4) {
+            const err: any = new TypeError('Invalid IP address.');
+            err.code = 'ERR_INVALID_ARG_VALUE';
+            throw err;
+        }
+        if (ipv6 !== undefined) {
+            if (typeof ipv6 !== 'string' || _isIP(ipv6) !== 6) {
+                const err: any = new TypeError('Invalid IP address.');
+                err.code = 'ERR_INVALID_ARG_VALUE';
+                throw err;
+            }
+        }
+        this._nitroResolver.setLocalAddress(ipv4, ipv6 || '::0');
     }
 
     clearCache(): void {
         this._nitroResolver.clearCache();
     }
 
-    resolve(hostname: string, rrtype: string = 'A', callback: ResolveCallback): void {
-        resolveDispatch(this._nitroResolver, hostname, rrtype, callback);
+    resolve(hostname: string, rrtype: string = 'A', callback?: ResolveCallback): any {
+        return resolveDispatch(this._nitroResolver, hostname, rrtype, callback);
     }
 
-    resolve4(hostname: string, options?: any, callback?: ResolveCallback): void {
+    resolve4(hostname: string, options?: any, callback?: ResolveCallback): any {
         let cb = callback || (typeof options === 'function' ? options : undefined);
-        let opts = (typeof options === 'object') ? options : {};
-        resolveHelperIp(this._nitroResolver.resolveipv4.bind(this._nitroResolver), hostname, opts, cb);
+        let opts = (typeof options === 'object' && options !== null) ? options : {};
+        return resolveHelperIp(this._nitroResolver.resolveipv4.bind(this._nitroResolver), hostname, opts, cb, 'queryA');
     }
 
-    resolve6(hostname: string, options?: any, callback?: ResolveCallback): void {
+    resolve6(hostname: string, options?: any, callback?: ResolveCallback): any {
         let cb = callback || (typeof options === 'function' ? options : undefined);
-        let opts = (typeof options === 'object') ? options : {};
-        resolveHelperIp(this._nitroResolver.resolveipv6.bind(this._nitroResolver), hostname, opts, cb);
+        let opts = (typeof options === 'object' && options !== null) ? options : {};
+        return resolveHelperIp(this._nitroResolver.resolveipv6.bind(this._nitroResolver), hostname, opts, cb, 'queryAaaa');
     }
 
-    resolveAny(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveAny.bind(this._nitroResolver), hostname, callback); }
-    resolveCname(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveCname.bind(this._nitroResolver), hostname, callback); }
-    resolveMx(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveMx.bind(this._nitroResolver), hostname, callback); }
-    resolveNaptr(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveNaptr.bind(this._nitroResolver), hostname, callback); }
-    resolveNs(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveNs.bind(this._nitroResolver), hostname, callback); }
-    resolvePtr(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolvePtr.bind(this._nitroResolver), hostname, callback); }
-    resolveSoa(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveSoa.bind(this._nitroResolver), hostname, callback); }
-    resolveSrv(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveSrv.bind(this._nitroResolver), hostname, callback); }
-    resolveCaa(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveCaa.bind(this._nitroResolver), hostname, callback); }
-    resolveTxt(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveTxt.bind(this._nitroResolver), hostname, callback); }
-    resolveTlsa(hostname: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.resolveTlsa.bind(this._nitroResolver), hostname, callback); }
+    resolveAny(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveAny.bind(this._nitroResolver), hostname, callback, undefined, 'queryAny'); }
+    resolveCname(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveCname.bind(this._nitroResolver), hostname, callback, undefined, 'queryCname'); }
+    resolveMx(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveMx.bind(this._nitroResolver), hostname, callback, undefined, 'queryMx'); }
+    resolveNaptr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveNaptr.bind(this._nitroResolver), hostname, callback, undefined, 'queryNaptr'); }
+    resolveNs(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveNs.bind(this._nitroResolver), hostname, callback, undefined, 'queryNs'); }
+    resolvePtr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolvePtr.bind(this._nitroResolver), hostname, callback, undefined, 'queryPtr'); }
+    resolveSoa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveSoa.bind(this._nitroResolver), hostname, callback, undefined, 'querySoa'); }
+    resolveSrv(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveSrv.bind(this._nitroResolver), hostname, callback, undefined, 'querySrv'); }
+    resolveCaa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveCaa.bind(this._nitroResolver), hostname, callback, undefined, 'queryCaa'); }
+    resolveTxt(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveTxt.bind(this._nitroResolver), hostname, callback, undefined, 'queryTxt'); }
+    resolveTlsa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveTlsa.bind(this._nitroResolver), hostname, callback, undefined, 'queryTlsa'); }
 
-    reverse(ip: string, callback: ResolveCallback) { resolveHelper(this._nitroResolver.reverse.bind(this._nitroResolver), ip, callback); }
+    reverse(ip: string, callback: ResolveCallback): any {
+        if (_isIP(ip) === 0) {
+            const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
+            err.code = 'EINVAL';
+            err.syscall = 'getHostByAddr';
+            err.hostname = ip;
+            throw err;
+        }
+        return resolveHelper(this._nitroResolver.reverse.bind(this._nitroResolver), ip, callback, undefined, 'getHostByAddr');
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -381,11 +450,16 @@ export class Resolver {
 // --------------------------------------------------------------------------
 
 export function getServers(): string[] {
+    if (_globalServersOverride !== null) return [..._globalServersOverride];
     return _formatServerList(JSON.parse(NitroDnsModule.getServers()));
 }
 
 export function setServers(servers: string[]): void {
     const validated = _validateServers(servers);
+    _globalServersOverride = [...validated];
+    if (validated.length === 0) {
+        return;
+    }
     NitroDnsModule.setServers(JSON.stringify(validated));
 }
 
@@ -405,19 +479,28 @@ export function setServers(servers: string[]): void {
 //
 // 用法：发起前 `const done = trackRequest()`，settle 后 `done()`（成功/失败都要，
 // 用 try/finally 包住回调，避免回调自己抛错时漏一次 release → 进程挂死）。
-function normalizeDnsError(err: any): any {
+function normalizeDnsError(err: any, syscall: string = 'queryA', hostname: string = ''): any {
     if (!err || typeof err !== 'object') return err;
     if (!err.code && typeof err.message === 'string') {
         const msg = err.message;
         if (/no record found/i.test(msg)) {
-            err.code = 'ENODATA';
+            err.code = syscall === 'getHostByAddr' ? 'ENOTFOUND' : 'ENODATA';
         } else if (/NXDOMAIN|not found|Non-Existent/i.test(msg)) {
             err.code = 'ENOTFOUND';
         } else if (/timed?\s*out/i.test(msg)) {
             err.code = 'ETIMEOUT';
-        } else if (/refused/i.test(msg)) {
+        } else if (/cancel/i.test(msg)) {
+            err.code = 'ECANCELLED';
+        } else if (/Operation not permitted|refused|Connection refused/i.test(msg)) {
+            err.code = syscall === 'getHostByAddr' ? 'ENOTFOUND' : 'ECONNREFUSED';
+        } else {
             err.code = 'ECONNREFUSED';
         }
+    }
+    if (err.code) {
+        err.syscall = syscall;
+        err.hostname = hostname;
+        err.message = hostname ? `${syscall} ${err.code} ${hostname}` : `${syscall} ${err.code}`;
     }
     return err;
 }
@@ -433,14 +516,10 @@ function resolveHelper<T>(
     promiseCall: (host: string) => Promise<string>,
     hostname: string,
     callback?: ResolveCallback,
-    transform?: (data: any) => T
-) {
-    if (!callback) return;
-    // ⚠️ 先建 promise、再登记 ref：promiseCall 是 Nitro/JSI 调用，hostname 类型不对
-    // 时（Node 的 dns 收 string，用户传数字/对象就走到这里）**同步抛**。反过来的
-    // 顺序会在同步抛时留下一个永不释放的 ref → 进程挂死。两步在同一同步 tick 内，
-    // 中间 loop 不可能收泵，所以这个顺序对 ref 语义没有影响。
-    // resolveDispatch 天然就是这个顺序（promise 在 `if (cb)` 之前就已创建）。
+    transform?: (data: any) => T,
+    syscall: string = 'query'
+): QueryReqWrap | undefined {
+    if (!callback) return undefined;
     const p = promiseCall(hostname);
     const done = trackRequest();
     p.then(json => {
@@ -449,8 +528,9 @@ function resolveHelper<T>(
             callback(null, transform ? transform(data) : data);
         } finally { done(); }
     }).catch((err: any) => {
-        try { callback(normalizeDnsError(err), null); } finally { done(); }
+        try { callback(normalizeDnsError(err, syscall, hostname), null); } finally { done(); }
     });
+    return new QueryReqWrap();
 }
 
 // Specialized helper for IPs with TTL support
@@ -458,10 +538,10 @@ function resolveHelperIp(
     promiseCall: (host: string) => Promise<string>,
     hostname: string,
     options: { ttl?: boolean },
-    callback?: ResolveCallback
-) {
-    if (!callback) return;
-    // 同上（resolveHelper）：先建 promise 再登记，避免 Nitro/JSI 同步抛时留下无主 ref。
+    callback?: ResolveCallback,
+    syscall: string = 'queryA'
+): QueryReqWrap | undefined {
+    if (!callback) return undefined;
     const p = promiseCall(hostname);
     const done = trackRequest();
     p.then(json => {
@@ -476,22 +556,29 @@ function resolveHelperIp(
             }
         } finally { done(); }
     }).catch((err: any) => {
-        try { callback(normalizeDnsError(err), null); } finally { done(); }
+        try { callback(normalizeDnsError(err, syscall, hostname), null); } finally { done(); }
     });
+    return new QueryReqWrap();
 }
 
 
-function resolveDispatch(resolver: any, hostname: string, rrtype: string | ResolveCallback, callback?: ResolveCallback) {
+function resolveDispatch(resolver: any, hostname: string, rrtype: string | ResolveCallback, callback?: ResolveCallback): QueryReqWrap | undefined {
     let type = 'A';
     let cb: any = callback;
     if (typeof rrtype === 'function') {
         cb = rrtype;
-    } else if (typeof rrtype === 'string') {
+    } else if (rrtype !== undefined) {
+        if (typeof rrtype !== 'string' || !RRTYPE_SYSCALL[rrtype]) {
+            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`);
+            err.code = 'ERR_INVALID_ARG_VALUE';
+            throw err;
+        }
         type = rrtype;
     }
 
     const r = (resolver as any);
     let p: Promise<string>;
+    const syscall = RRTYPE_SYSCALL[type] || 'queryA';
 
     switch (type) {
         case 'A': p = r.resolve4 ? r.resolve4(hostname) : r.resolveipv4(hostname); break;
@@ -507,9 +594,11 @@ function resolveDispatch(resolver: any, hostname: string, rrtype: string | Resol
         case 'TXT': p = r.resolveTxt(hostname); break;
         case 'CAA': p = r.resolveCaa(hostname); break;
         case 'TLSA': p = r.resolveTlsa(hostname); break;
-        default:
-            if (cb) cb(new Error(`Unknown rrtype: ${type}`), null);
-            return;
+        default: {
+            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(type)}`);
+            err.code = 'ERR_INVALID_ARG_VALUE';
+            throw err;
+        }
     }
 
     if (cb) {
@@ -523,41 +612,51 @@ function resolveDispatch(resolver: any, hostname: string, rrtype: string | Resol
                 cb(null, res)
             } finally { done(); }
         }).catch((e: any) => {
-            try { cb(normalizeDnsError(e), null); } finally { done(); }
+            try { cb(normalizeDnsError(e, syscall, hostname), null); } finally { done(); }
         });
     }
+    return new QueryReqWrap();
 }
 
 
-export function resolve(hostname: string, rrtype: string = 'A', callback: ResolveCallback): void {
-    resolveDispatch(NitroDnsModule, hostname, rrtype, callback);
+export function resolve(hostname: string, rrtype: string = 'A', callback?: ResolveCallback): any {
+    return resolveDispatch(NitroDnsModule, hostname, rrtype, callback);
 }
 
-export function resolve4(hostname: string, options?: any, callback?: ResolveCallback): void {
+export function resolve4(hostname: string, options?: any, callback?: ResolveCallback): any {
     let cb = callback || (typeof options === 'function' ? options : undefined);
-    let opts = (typeof options === 'object') ? options : {};
-    resolveHelperIp(NitroDnsModule.resolve4.bind(NitroDnsModule), hostname, opts, cb);
+    let opts = (typeof options === 'object' && options !== null) ? options : {};
+    return resolveHelperIp(NitroDnsModule.resolve4.bind(NitroDnsModule), hostname, opts, cb, 'queryA');
 }
 
-export function resolve6(hostname: string, options?: any, callback?: ResolveCallback): void {
+export function resolve6(hostname: string, options?: any, callback?: ResolveCallback): any {
     let cb = callback || (typeof options === 'function' ? options : undefined);
-    let opts = (typeof options === 'object') ? options : {};
-    resolveHelperIp(NitroDnsModule.resolve6.bind(NitroDnsModule), hostname, opts, cb);
+    let opts = (typeof options === 'object' && options !== null) ? options : {};
+    return resolveHelperIp(NitroDnsModule.resolve6.bind(NitroDnsModule), hostname, opts, cb, 'queryAaaa');
 }
 
-export function resolveAny(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname, callback); }
-export function resolveCname(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname, callback); }
-export function resolveMx(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname, callback); }
-export function resolveNaptr(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname, callback); }
-export function resolveNs(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname, callback); }
-export function resolvePtr(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname, callback); }
-export function resolveSoa(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname, callback); }
-export function resolveSrv(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname, callback); }
-export function resolveCaa(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname, callback); }
-export function resolveTxt(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname, callback); }
-export function resolveTlsa(hostname: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname, callback); }
+export function resolveAny(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname, callback, undefined, 'queryAny'); }
+export function resolveCname(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname, callback, undefined, 'queryCname'); }
+export function resolveMx(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname, callback, undefined, 'queryMx'); }
+export function resolveNaptr(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname, callback, undefined, 'queryNaptr'); }
+export function resolveNs(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname, callback, undefined, 'queryNs'); }
+export function resolvePtr(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname, callback, undefined, 'queryPtr'); }
+export function resolveSoa(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname, callback, undefined, 'querySoa'); }
+export function resolveSrv(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname, callback, undefined, 'querySrv'); }
+export function resolveCaa(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname, callback, undefined, 'queryCaa'); }
+export function resolveTxt(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname, callback, undefined, 'queryTxt'); }
+export function resolveTlsa(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname, callback, undefined, 'queryTlsa'); }
 
-export function reverse(ip: string, callback: ResolveCallback) { resolveHelper(NitroDnsModule.reverse.bind(NitroDnsModule), ip, callback); }
+export function reverse(ip: string, callback: ResolveCallback): any {
+    if (_isIP(ip) === 0) {
+        const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
+        err.code = 'EINVAL';
+        err.syscall = 'getHostByAddr';
+        err.hostname = ip;
+        throw err;
+    }
+    return resolveHelper(NitroDnsModule.reverse.bind(NitroDnsModule), ip, callback, undefined, 'getHostByAddr');
+}
 
 export function setNativeInterceptionEnabled(enabled: boolean): void {
     NitroDnsModule.setNativeInterceptionEnabled(enabled);
@@ -587,13 +686,13 @@ export function setCachePolicy(policy: CachePolicy, staleTtl: number = 3600): vo
 // 所以同样必须登记 handle-ref —— 否则在途请求顶不住 loop、promise 永不 settle、
 // 进程静默 exit 0。
 // 用 try/finally：回调（这里是 await）自己抛错时也不能漏一次 release。
-async function handlePromise(fn: (h: string) => Promise<string>, host: string) {
+async function handlePromise(fn: (h: string) => Promise<string>, host: string, syscall: string = 'query') {
     const done = trackRequest();
     try {
         return JSON.parse(await fn(host));
-    } catch (e: any) { throw normalizeDnsError(e); } finally { done(); }
+    } catch (e: any) { throw normalizeDnsError(e, syscall, host); } finally { done(); }
 }
-async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string, options?: any) {
+async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string, options?: any, syscall: string = 'queryA') {
     const done = trackRequest();
     try {
         const json = await fn(host);
@@ -602,7 +701,7 @@ async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string,
             return data.map((d: any) => ({ address: d.address, ttl: d.ttl }));
         }
         return data.map((d: any) => d.address);
-    } catch (e: any) { throw normalizeDnsError(e); } finally { done(); }
+    } catch (e: any) { throw normalizeDnsError(e, syscall, host); } finally { done(); }
 }
 
 
@@ -621,9 +720,16 @@ export class ResolverPromises {
     cancel() { this._r.cancel(); }
     clearCache() { this._r.clearCache(); }
 
-    resolve(hostname: string, rrtype: string = 'A') { return new Promise((res, rej) => this._r.resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolve4(hostname: string, options?: any) { return handlePromiseIp((h) => (this._r as any)._nitroResolver.resolveipv4(h), hostname, options); }
-    resolve6(hostname: string, options?: any) { return handlePromiseIp((h) => (this._r as any)._nitroResolver.resolveipv6(h), hostname, options); }
+    resolve(hostname: string, rrtype: string = 'A') {
+        if (rrtype !== undefined && (typeof rrtype !== 'string' || !RRTYPE_SYSCALL[rrtype])) {
+            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`);
+            err.code = 'ERR_INVALID_ARG_VALUE';
+            throw err;
+        }
+        return new Promise((res, rej) => this._r.resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d)));
+    }
+    resolve4(hostname: string, options?: any) { return handlePromiseIp((h) => (this._r as any)._nitroResolver.resolveipv4(h), hostname, options, 'queryA'); }
+    resolve6(hostname: string, options?: any) { return handlePromiseIp((h) => (this._r as any)._nitroResolver.resolveipv6(h), hostname, options, 'queryAaaa'); }
 
     resolveAny(hostname: string) { return new Promise((res, rej) => this._r.resolveAny(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
     resolveCname(hostname: string) { return new Promise((res, rej) => this._r.resolveCname(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
@@ -636,7 +742,16 @@ export class ResolverPromises {
     resolveCaa(hostname: string) { return new Promise((res, rej) => this._r.resolveCaa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
     resolveTxt(hostname: string) { return new Promise((res, rej) => this._r.resolveTxt(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
     resolveTlsa(hostname: string) { return new Promise((res, rej) => this._r.resolveTlsa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    reverse(ip: string) { return new Promise((res, rej) => this._r.reverse(ip, (e: any, d: any) => e ? rej(e) : res(d))); }
+    reverse(ip: string) {
+        if (_isIP(ip) === 0) {
+            const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
+            err.code = 'EINVAL';
+            err.syscall = 'getHostByAddr';
+            err.hostname = ip;
+            return Promise.reject(err);
+        }
+        return new Promise((res, rej) => this._r.reverse(ip, (e: any, d: any) => e ? rej(e) : res(d)));
+    }
 }
 
 
@@ -660,21 +775,37 @@ export const promises = {
         _validateLookupServiceInput(address, port);
         return new Promise((res, rej) => lookupService(address, +port, (err, hostname, service) => err ? rej(err) : res({ hostname, service } as any)));
     },
-    resolve: async (hostname: string, rrtype: string = 'A') => new Promise((res, rej) => resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d))),
+    resolve: (hostname: string, rrtype: string = 'A') => {
+        if (rrtype !== undefined && (typeof rrtype !== 'string' || !RRTYPE_SYSCALL[rrtype])) {
+            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`);
+            err.code = 'ERR_INVALID_ARG_VALUE';
+            throw err;
+        }
+        return new Promise((res, rej) => resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d)));
+    },
     resolve4: async (hostname: string, options?: any) => new Promise((res, rej) => resolve4(hostname, options, (e: any, d: any) => e ? rej(e) : res(d))),
     resolve6: async (hostname: string, options?: any) => new Promise((res, rej) => resolve6(hostname, options, (e: any, d: any) => e ? rej(e) : res(d))),
-    resolveAny: async (hostname: string) => handlePromise(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname),
-    resolveCname: async (hostname: string) => handlePromise(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname),
-    resolveMx: async (hostname: string) => handlePromise(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname),
-    resolveNaptr: async (hostname: string) => handlePromise(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname),
-    resolveNs: async (hostname: string) => handlePromise(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname),
-    resolvePtr: async (hostname: string) => handlePromise(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname),
-    resolveSoa: async (hostname: string) => handlePromise(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname),
-    resolveSrv: async (hostname: string) => handlePromise(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname),
-    resolveCaa: async (hostname: string) => handlePromise(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname),
-    resolveTxt: async (hostname: string) => handlePromise(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname),
-    resolveTlsa: async (hostname: string) => handlePromise(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname),
-    reverse: async (ip: string) => handlePromise(NitroDnsModule.reverse.bind(NitroDnsModule), ip),
+    resolveAny: async (hostname: string) => handlePromise(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname, 'queryAny'),
+    resolveCname: async (hostname: string) => handlePromise(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname, 'queryCname'),
+    resolveMx: async (hostname: string) => handlePromise(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname, 'queryMx'),
+    resolveNaptr: async (hostname: string) => handlePromise(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname, 'queryNaptr'),
+    resolveNs: async (hostname: string) => handlePromise(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname, 'queryNs'),
+    resolvePtr: async (hostname: string) => handlePromise(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname, 'queryPtr'),
+    resolveSoa: async (hostname: string) => handlePromise(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname, 'querySoa'),
+    resolveSrv: async (hostname: string) => handlePromise(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname, 'querySrv'),
+    resolveCaa: async (hostname: string) => handlePromise(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname, 'queryCaa'),
+    resolveTxt: async (hostname: string) => handlePromise(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname, 'queryTxt'),
+    resolveTlsa: async (hostname: string) => handlePromise(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname, 'queryTlsa'),
+    reverse: async (ip: string) => {
+        if (_isIP(ip) === 0) {
+            const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
+            err.code = 'EINVAL';
+            err.syscall = 'getHostByAddr';
+            err.hostname = ip;
+            throw err;
+        }
+        return handlePromise(NitroDnsModule.reverse.bind(NitroDnsModule), ip, 'getHostByAddr');
+    },
 
     clearCache: async () => NitroDnsModule.clearCache(),
     setCacheSize: async (size: number) => NitroDnsModule.setCacheSize(size),
