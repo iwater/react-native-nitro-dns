@@ -39,6 +39,13 @@ let defaultResultOrder: 'ipv4first' | 'ipv6first' | 'verbatim' = 'verbatim';
  * Sets the default value of the `order` parameter used in `dns.lookup()`.
  */
 export function setDefaultResultOrder(order: 'ipv4first' | 'ipv6first' | 'verbatim'): void {
+    if (order !== 'verbatim' && order !== 'ipv4first' && order !== 'ipv6first') {
+        const err: any = new TypeError(
+            `The argument 'dnsOrder' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received ${_inspect(order)}`
+        );
+        err.code = 'ERR_INVALID_ARG_VALUE';
+        throw err;
+    }
     defaultResultOrder = order;
 }
 
@@ -117,8 +124,66 @@ function _validateLookupServiceInput(address: any, port: any): void {
     _validatePort(port);
 }
 
-// --------------------------------------------------------------------------
-// Lookup
+function _formatServerList(servers: string[]): string[] {
+    return servers.map(s => {
+        let out = s.replace(/^(?:udp|tcp):\/\//, '');
+        if (out.startsWith('[')) {
+            const m = out.match(/^\[([^\]]+)\](?::(\d+))?$/);
+            if (m) {
+                if (!m[2] || m[2] === '53') return m[1];
+                return out;
+            }
+        }
+        if (out.endsWith(':53') && out.indexOf(':') === out.lastIndexOf(':')) {
+            return out.slice(0, -3);
+        }
+        return out;
+    });
+}
+
+function _validateServers(servers: unknown): string[] {
+    if (!Array.isArray(servers)) {
+        const err: any = new TypeError(
+            `The "servers" argument must be an instance of Array. Received ${servers === null ? 'null' : `type ${typeof servers} (${_inspect(servers)})`}`
+        );
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+    }
+    const out: string[] = [];
+    for (const s of servers) {
+        if (typeof s !== 'string') {
+            const err: any = new TypeError(`The "servers[${out.length}]" property must be of type string. Received ${typeof s}`);
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+        }
+        let ip = s;
+        if (s.startsWith('[')) {
+            const m = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+            if (!m || _isIP(m[1]) !== 6 || (m[2] !== undefined && (Number(m[2]) <= 0 || Number(m[2]) > 65535))) {
+                const err: any = new TypeError(`Invalid IP address: ${s}`);
+                err.code = 'ERR_INVALID_IP_ADDRESS';
+                throw err;
+            }
+            ip = s;
+        } else if (s.includes(':') && _isIP(s) === 0) {
+            const idx = s.lastIndexOf(':');
+            const host = s.slice(0, idx);
+            const portStr = s.slice(idx + 1);
+            const portNum = Number(portStr);
+            if (_isIP(host) !== 4 || !/^\d+$/.test(portStr) || portNum <= 0 || portNum > 65535) {
+                const err: any = new TypeError(`Invalid IP address: ${s}`);
+                err.code = 'ERR_INVALID_IP_ADDRESS';
+                throw err;
+            }
+        } else if (_isIP(s) === 0) {
+            const err: any = new TypeError(`Invalid IP address: ${s}`);
+            err.code = 'ERR_INVALID_IP_ADDRESS';
+            throw err;
+        }
+        out.push(ip);
+    }
+    return out;
+}
 // --------------------------------------------------------------------------
 export function lookup(hostname: string, options?: number | LookupOptions | LookupCallback, callback?: LookupCallback): void {
     let cb: any;
@@ -202,7 +267,6 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
     }
 }
 
-
 // --------------------------------------------------------------------------
 // Lookup Service
 // --------------------------------------------------------------------------
@@ -243,11 +307,12 @@ export function lookupService(address: string, port: number, callback: (err: Err
 export class Resolver {
     private _nitroResolver: NitroResolver;
 
-    constructor(options?: { servers?: string[], timeout?: number, tries?: number, maxTimeout?: number, cacheSize?: number }) {
+    constructor() {
+        const options: { servers?: string[], timeout?: number, tries?: number, maxTimeout?: number, cacheSize?: number } | undefined = arguments[0];
         let configJson: string | undefined = undefined;
-        if (options) {
+        if (typeof options === 'object' && options !== null) {
             const config: any = {};
-            if (options.servers) config.servers = options.servers;
+            if (Array.isArray(options.servers)) config.servers = options.servers;
             if (options.timeout !== undefined) config.timeout = options.timeout; // -1 or >0
             if (options.tries !== undefined) config.attempts = options.tries;
             if (options.maxTimeout !== undefined) config.maxTimeout = options.maxTimeout;
@@ -264,11 +329,12 @@ export class Resolver {
     }
 
     getServers(): string[] {
-        return JSON.parse(this._nitroResolver.getServers());
+        return _formatServerList(JSON.parse(this._nitroResolver.getServers()));
     }
 
     setServers(servers: string[]): void {
-        this._nitroResolver.setServers(JSON.stringify(servers));
+        const validated = _validateServers(servers);
+        this._nitroResolver.setServers(JSON.stringify(validated));
     }
 
     setLocalAddress(ipv4?: string, ipv6?: string): void {
@@ -315,11 +381,12 @@ export class Resolver {
 // --------------------------------------------------------------------------
 
 export function getServers(): string[] {
-    return JSON.parse(NitroDnsModule.getServers());
+    return _formatServerList(JSON.parse(NitroDnsModule.getServers()));
 }
 
 export function setServers(servers: string[]): void {
-    NitroDnsModule.setServers(JSON.stringify(servers));
+    const validated = _validateServers(servers);
+    NitroDnsModule.setServers(JSON.stringify(validated));
 }
 
 // --------------------------------------------------------------------------
@@ -541,14 +608,16 @@ async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string,
 
 export class ResolverPromises {
     private _r: Resolver;
-    constructor(resolverOrOptions?: Resolver | any) {
-        this._r = resolverOrOptions && typeof (resolverOrOptions as any)._nitroResolver === 'object'
+    constructor() {
+        const resolverOrOptions: any = arguments[0];
+        this._r = resolverOrOptions && typeof resolverOrOptions._nitroResolver === 'object'
             ? resolverOrOptions
-            : new Resolver(resolverOrOptions);
+            : new (Resolver as any)(resolverOrOptions);
     }
 
     getServers() { return this._r.getServers(); }
     setServers(s: string[]) { this._r.setServers(s); }
+    setLocalAddress(ipv4?: string, ipv6?: string) { this._r.setLocalAddress(ipv4, ipv6); }
     cancel() { this._r.cancel(); }
     clearCache() { this._r.clearCache(); }
 
@@ -572,6 +641,8 @@ export class ResolverPromises {
 
 
 export const promises = {
+    getDefaultResultOrder,
+    setDefaultResultOrder,
     getServers,
     setServers,
     lookup: async (hostname: string, options?: any) => {
