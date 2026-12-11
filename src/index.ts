@@ -10,13 +10,34 @@ const NitroDnsModule = NitroModules.createHybridObject<NitroDns>('NitroDns')
 
 export { CachePolicy };
 
-// Types
+// --------------------------------------------------------------------------
+// Public & Internal Types
+// --------------------------------------------------------------------------
+
+export interface DnsErrnoException extends Error {
+    errno?: number;
+    code?: string;
+    path?: string;
+    syscall?: string;
+    hostname?: string;
+}
+
+export type ResultOrder = 'ipv4first' | 'ipv6first' | 'verbatim';
+
 export interface LookupOptions {
     family?: number;
     hints?: number;
     all?: boolean;
     verbatim?: boolean;
-    order?: 'ipv4first' | 'ipv6first' | 'verbatim';
+    order?: ResultOrder;
+}
+
+export interface LookupOneOptions extends LookupOptions {
+    all?: false;
+}
+
+export interface LookupAllOptions extends LookupOptions {
+    all: true;
 }
 
 export interface LookupAddress {
@@ -24,27 +45,217 @@ export interface LookupAddress {
     family: number;
 }
 
-export type LookupServiceCallback = (err: Error | null, hostname: string, service: string) => void;
-export type LookupCallback = (err: Error | null, address: string | LookupAddress[], family?: number) => void;
-export type ResolveCallback = (err: Error | null, records: any) => void;
+export interface LookupServiceResult {
+    hostname: string;
+    service: string;
+}
+
+export interface ResolveOptions {
+    ttl?: boolean;
+}
+
+export interface ResolveWithTtlOptions extends ResolveOptions {
+    ttl: true;
+}
+
+export interface RecordWithTtl {
+    address: string;
+    ttl: number;
+}
+
+export interface MxRecord {
+    priority: number;
+    exchange: string;
+}
+
+export interface NaptrRecord {
+    flags: string;
+    service: string;
+    regexp: string;
+    replacement: string;
+    order: number;
+    preference: number;
+}
+
+export interface SoaRecord {
+    nsname: string;
+    hostmaster: string;
+    serial: number;
+    refresh: number;
+    retry: number;
+    expire: number;
+    minttl: number;
+}
+
+export interface SrvRecord {
+    priority: number;
+    weight: number;
+    port: number;
+    name: string;
+}
+
+export interface CaaRecord {
+    critical: number;
+    issue?: string;
+    issuewild?: string;
+    iodef?: string;
+    contactemail?: string;
+    contactphone?: string;
+}
+
+export interface TlsaRecord {
+    certUsage: number;
+    selector: number;
+    matchingType: number;
+    data: string;
+}
+
+export interface AnyARecord extends RecordWithTtl {
+    type: 'A';
+}
+
+export interface AnyAaaaRecord extends RecordWithTtl {
+    type: 'AAAA';
+}
+
+export interface AnyCnameRecord {
+    type: 'CNAME';
+    value: string;
+}
+
+export interface AnyMxRecord extends MxRecord {
+    type: 'MX';
+}
+
+export interface AnyNaptrRecord extends NaptrRecord {
+    type: 'NAPTR';
+}
+
+export interface AnyNsRecord {
+    type: 'NS';
+    value: string;
+}
+
+export interface AnyPtrRecord {
+    type: 'PTR';
+    value: string;
+}
+
+export interface AnySoaRecord extends SoaRecord {
+    type: 'SOA';
+}
+
+export interface AnySrvRecord extends SrvRecord {
+    type: 'SRV';
+}
+
+export interface AnyTxtRecord {
+    type: 'TXT';
+    entries: string[];
+}
+
+export interface AnyCaaRecord extends CaaRecord {
+    type: 'CAA';
+}
+
+export interface AnyTlsaRecord extends TlsaRecord {
+    type: 'TLSA';
+}
+
+export type AnyRecord =
+    | AnyARecord
+    | AnyAaaaRecord
+    | AnyCnameRecord
+    | AnyMxRecord
+    | AnyNaptrRecord
+    | AnyNsRecord
+    | AnyPtrRecord
+    | AnySoaRecord
+    | AnySrvRecord
+    | AnyTxtRecord
+    | AnyCaaRecord
+    | AnyTlsaRecord;
+
+export interface ResolveRecordMap {
+    A: string[];
+    AAAA: string[];
+    ANY: AnyRecord[];
+    CNAME: string[];
+    MX: MxRecord[];
+    NAPTR: NaptrRecord[];
+    NS: string[];
+    PTR: string[];
+    SOA: SoaRecord;
+    SRV: SrvRecord[];
+    TXT: string[][];
+    CAA: CaaRecord[];
+    TLSA: TlsaRecord[];
+}
+
+export type ResourceRecordType = keyof ResolveRecordMap;
+
+export type ResolveResultValue = ResolveRecordMap[ResourceRecordType] | RecordWithTtl[];
+
+export interface ResolverOptions {
+    servers?: string[];
+    timeout?: number;
+    tries?: number;
+    maxTimeout?: number;
+    cacheSize?: number;
+}
+
+interface ResolverConfigPayload {
+    servers?: string[];
+    timeout?: number;
+    attempts?: number;
+    maxTimeout?: number;
+    cacheSize?: number;
+}
+
+interface RawIpRecord {
+    address: string;
+    ttl: number;
+    family?: number;
+}
+
+type InspectableValue =
+    | string
+    | number
+    | boolean
+    | bigint
+    | symbol
+    | object
+    | ((...args: never[]) => void)
+    | null
+    | undefined;
+
+export type LookupServiceCallback = (err: DnsErrnoException | null, hostname: string, service: string) => void;
+export type LookupCallback = (err: DnsErrnoException | null, address: string | LookupAddress[], family?: number) => void;
+export type LookupOneCallback = (err: DnsErrnoException | null, address: string, family: number) => void;
+export type LookupAllCallback = (err: DnsErrnoException | null, addresses: LookupAddress[]) => void;
+export type ResolveCallback<T = ResolveResultValue> = (err: DnsErrnoException | null, records: T) => void;
+
+export class QueryReqWrap {}
+export class GetAddrInfoReqWrap {}
+export class GetNameInfoReqWrap {}
 
 // Constants（与 Node 对齐：getaddrinfo 的 AI_* 实际值；Node 没有 HINTS 导出）
 export const ADDRCONFIG = 1024;
 export const V4MAPPED = 2048;
 export const ALL = 256;
 
-let defaultResultOrder: 'ipv4first' | 'ipv6first' | 'verbatim' = 'verbatim';
+let defaultResultOrder: ResultOrder = 'verbatim';
 
 /**
  * Sets the default value of the `order` parameter used in `dns.lookup()`.
  */
-export function setDefaultResultOrder(order: 'ipv4first' | 'ipv6first' | 'verbatim'): void {
+export function setDefaultResultOrder(order: ResultOrder): void {
     if (order !== 'verbatim' && order !== 'ipv4first' && order !== 'ipv6first') {
-        const err: any = new TypeError(
-            `The argument 'dnsOrder' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received ${_inspect(order)}`
+        throw makeDnsError(
+            `The argument 'dnsOrder' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received ${_inspect(order)}`,
+            'ERR_INVALID_ARG_VALUE',
+            TypeError
         );
-        err.code = 'ERR_INVALID_ARG_VALUE';
-        throw err;
     }
     defaultResultOrder = order;
 }
@@ -52,23 +263,40 @@ export function setDefaultResultOrder(order: 'ipv4first' | 'ipv6first' | 'verbat
 /**
  * Returns the default value of `order` parameter used in `dns.lookup()`.
  */
-export function getDefaultResultOrder(): string {
+export function getDefaultResultOrder(): ResultOrder {
     return defaultResultOrder;
 }
 
-// Error helpers
-function createError(code: string, message: string, hostname?: string) {
-    const err: any = new Error(`${code} ${message} ${hostname || ''}`);
+// --------------------------------------------------------------------------
+// Error Helpers
+// --------------------------------------------------------------------------
+
+type ErrorCtor = ErrorConstructor | TypeErrorConstructor | RangeErrorConstructor;
+
+function makeDnsError(
+    message: string,
+    code: string,
+    Ctor: ErrorCtor = Error,
+    syscall?: string,
+    hostname?: string
+): DnsErrnoException {
+    const err: DnsErrnoException = new Ctor(message);
     err.code = code;
-    err.hostname = hostname;
+    if (syscall !== undefined) err.syscall = syscall;
+    if (hostname !== undefined) err.hostname = hostname;
     return err;
 }
 
+function createError(code: string, message: string, hostname?: string): DnsErrnoException {
+    return makeDnsError(`${code} ${message} ${hostname || ''}`, code, Error, undefined, hostname);
+}
+
+function toErrorObject(caught: object | string | number | boolean | null | undefined): Error {
+    return caught instanceof Error ? caught : new Error(String(caught));
+}
+
 // --------------------------------------------------------------------------
-// Node 兼容的参数校验（lookupService 用）
-// isIP 正则逐字移植自 node v22 lib/internal/net.js；校验顺序、错误类型与
-// code 对齐 lib/dns.js 的 lookupService 与 lib/internal/validators.js 的
-// validatePort（均为同步抛出）。
+// Node 兼容的参数校验
 // --------------------------------------------------------------------------
 const _v4Seg = '(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])';
 const _v4Str = `(?:${_v4Seg}\\.){3}${_v4Seg}`;
@@ -85,39 +313,39 @@ const _IPv6Reg = new RegExp('^(?:' +
     `(?::(?:(?::${_v6Seg}){0,5}:${_v4Str}|(?::${_v6Seg}){1,7}|:))` +
 ')(?:%[0-9a-zA-Z-.:]{1,})?$');
 
-function _isIP(s: any): number {
+function _isIP(s: InspectableValue): number {
     if (typeof s !== 'string') return 0;
     if (_IPv4Reg.test(s)) return 4;
     if (_IPv6Reg.test(s)) return 6;
     return 0;
 }
 
-function _inspect(v: any): string {
+function _inspect(v: InspectableValue): string {
     return typeof v === 'string' ? `'${v}'` : String(v);
 }
 
-function _throwInvalidArgValue(name: string, value: any): never {
-    const err: any = new TypeError(`The argument '${name}' is invalid. Received ${_inspect(value)}`);
-    err.code = 'ERR_INVALID_ARG_VALUE';
-    throw err;
+function _throwInvalidArgValue(name: string, value: InspectableValue): never {
+    throw makeDnsError(
+        `The argument '${name}' is invalid. Received ${_inspect(value)}`,
+        'ERR_INVALID_ARG_VALUE',
+        TypeError
+    );
 }
 
-// node:internal/validators validatePort 的逐字移植（lookupService 处恒为
-// name='Port', allowZero=true，故去掉 allowZero 参数与 `port === 0` 分支）
-function _validatePort(port: any): void {
+function _validatePort(port: InspectableValue): void {
     if ((typeof port !== 'number' && typeof port !== 'string') ||
         (typeof port === 'string' && port.trim().length === 0) ||
         +port !== (+port >>> 0) ||
         Number(port) > 0xFFFF) {
-        const err: any = new RangeError(
-            `Port should be >= 0 and < 65536. Received type ${typeof port} (${_inspect(port)}).`);
-        err.code = 'ERR_SOCKET_BAD_PORT';
-        throw err;
+        throw makeDnsError(
+            `Port should be >= 0 and < 65536. Received type ${typeof port} (${_inspect(port)}).`,
+            'ERR_SOCKET_BAD_PORT',
+            RangeError
+        );
     }
 }
 
-// callback 与 promises 两个入口共享的输入校验（同步抛，与 Node 一致）
-function _validateLookupServiceInput(address: any, port: any): void {
+function _validateLookupServiceInput(address: InspectableValue, port: InspectableValue): void {
     if (_isIP(address) === 0) {
         _throwInvalidArgValue('address', address);
     }
@@ -126,7 +354,7 @@ function _validateLookupServiceInput(address: any, port: any): void {
 
 function _formatServerList(servers: string[]): string[] {
     return servers.map(s => {
-        let out = s.replace(/^(?:udp|tcp):\/\//, '');
+        const out = s.replace(/^(?:udp|tcp):\/\//, '');
         if (out.startsWith('[')) {
             const m = out.match(/^\[([^\]]+)\](?::(\d+))?$/);
             if (m) {
@@ -141,87 +369,111 @@ function _formatServerList(servers: string[]): string[] {
     });
 }
 
-function _validateServers(servers: unknown): string[] {
+function _validateServers(servers: InspectableValue): string[] {
     if (!Array.isArray(servers)) {
-        const err: any = new TypeError(
-            `The "servers" argument must be an instance of Array. Received ${servers === null ? 'null' : `type ${typeof servers} (${_inspect(servers)})`}`
+        throw makeDnsError(
+            `The "servers" argument must be an instance of Array. Received ${servers === null ? 'null' : `type ${typeof servers} (${_inspect(servers)})`}`,
+            'ERR_INVALID_ARG_TYPE',
+            TypeError
         );
-        err.code = 'ERR_INVALID_ARG_TYPE';
-        throw err;
     }
     const out: string[] = [];
     for (const s of servers) {
         if (typeof s !== 'string') {
-            const err: any = new TypeError(`The "servers[${out.length}]" property must be of type string. Received ${typeof s}`);
-            err.code = 'ERR_INVALID_ARG_TYPE';
-            throw err;
+            throw makeDnsError(
+                `The "servers[${out.length}]" property must be of type string. Received ${typeof s}`,
+                'ERR_INVALID_ARG_TYPE',
+                TypeError
+            );
         }
-        let ip = s;
         if (s.startsWith('[')) {
             const m = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
             if (!m || _isIP(m[1]) !== 6 || (m[2] !== undefined && (Number(m[2]) <= 0 || Number(m[2]) > 65535))) {
-                const err: any = new TypeError(`Invalid IP address: ${s}`);
-                err.code = 'ERR_INVALID_IP_ADDRESS';
-                throw err;
+                throw makeDnsError(`Invalid IP address: ${s}`, 'ERR_INVALID_IP_ADDRESS', TypeError);
             }
-            ip = s;
         } else if (s.includes(':') && _isIP(s) === 0) {
             const idx = s.lastIndexOf(':');
             const host = s.slice(0, idx);
             const portStr = s.slice(idx + 1);
             const portNum = Number(portStr);
             if (_isIP(host) !== 4 || !/^\d+$/.test(portStr) || portNum <= 0 || portNum > 65535) {
-                const err: any = new TypeError(`Invalid IP address: ${s}`);
-                err.code = 'ERR_INVALID_IP_ADDRESS';
-                throw err;
+                throw makeDnsError(`Invalid IP address: ${s}`, 'ERR_INVALID_IP_ADDRESS', TypeError);
             }
         } else if (_isIP(s) === 0) {
-            const err: any = new TypeError(`Invalid IP address: ${s}`);
-            err.code = 'ERR_INVALID_IP_ADDRESS';
-            throw err;
+            throw makeDnsError(`Invalid IP address: ${s}`, 'ERR_INVALID_IP_ADDRESS', TypeError);
         }
-        out.push(ip);
+        out.push(s);
     }
     return out;
 }
-class GetAddrInfoReqWrap {}
-class GetNameInfoReqWrap {}
+
+function _validateLookupFamily(options?: number | LookupOptions): void {
+    if (typeof options === 'number') {
+        if (options !== 0 && options !== 4 && options !== 6) {
+            throw makeDnsError(
+                `The argument 'family' must be one of: 0, 4, 6. Received ${_inspect(options)}`,
+                'ERR_INVALID_ARG_VALUE',
+                TypeError
+            );
+        }
+    } else if (typeof options === 'object' && options !== null && options.family !== undefined) {
+        if (options.family !== 0 && options.family !== 4 && options.family !== 6) {
+            throw makeDnsError(
+                `The property 'options.family' must be one of: 0, 4, 6. Received ${_inspect(options.family)}`,
+                'ERR_INVALID_ARG_VALUE',
+                TypeError
+            );
+        }
+    }
+}
 
 // --------------------------------------------------------------------------
-export function lookup(hostname: string, options?: number | LookupOptions | LookupCallback, callback?: LookupCallback): any {
-    let cb: any;
+// Lookup
+// --------------------------------------------------------------------------
+
+export function lookup(hostname: string, callback: LookupOneCallback): GetAddrInfoReqWrap;
+export function lookup(hostname: string, family: number, callback: LookupOneCallback): GetAddrInfoReqWrap;
+export function lookup(hostname: string, options: LookupAllOptions, callback: LookupAllCallback): GetAddrInfoReqWrap;
+export function lookup(hostname: string, options: LookupOneOptions, callback: LookupOneCallback): GetAddrInfoReqWrap;
+export function lookup(hostname: string, options: LookupOptions, callback: LookupCallback): GetAddrInfoReqWrap;
+export function lookup(
+    hostname: string,
+    options?: number | LookupOptions | LookupCallback | LookupOneCallback | LookupAllCallback,
+    callback?: LookupCallback | LookupOneCallback | LookupAllCallback
+): GetAddrInfoReqWrap {
+    let cb: LookupCallback | undefined;
     let opts: LookupOptions = {};
 
     if (typeof options === 'function') {
-        cb = options;
+        cb = options as LookupCallback;
     } else if (typeof options === 'number') {
         opts = { family: options };
-        if (typeof callback === 'function') cb = callback;
+        if (typeof callback === 'function') cb = callback as LookupCallback;
     } else if (typeof options === 'object' && options !== null) {
         opts = options;
-        if (typeof callback === 'function') cb = callback;
-    } else {
-        if (typeof callback === 'function') cb = callback;
+        if (typeof callback === 'function') cb = callback as LookupCallback;
+    } else if (typeof callback === 'function') {
+        cb = callback as LookupCallback;
     }
 
     const family = opts.family ?? 0;
     if (family !== 0 && family !== 4 && family !== 6) {
-        const err: any = new TypeError(
-            `The property 'options.family' must be one of: 0, 4, 6. Received ${_inspect(family)}`
+        throw makeDnsError(
+            `The property 'options.family' must be one of: 0, 4, 6. Received ${_inspect(family)}`,
+            'ERR_INVALID_ARG_VALUE',
+            TypeError
         );
-        err.code = 'ERR_INVALID_ARG_VALUE';
-        throw err;
     }
 
-    // Match Node.js lib/dns.js: IP literals bypass DNS resolution and return immediately (async callback)
     const ipFamily = _isIP(hostname);
     if (ipFamily !== 0) {
         if (cb) {
+            const fn = cb;
             setImmediate(() => {
                 if (opts.all) {
-                    cb(null, [{ address: hostname, family: ipFamily }]);
+                    fn(null, [{ address: hostname, family: ipFamily }]);
                 } else {
-                    cb(null, hostname, ipFamily);
+                    fn(null, hostname, ipFamily);
                 }
             });
         }
@@ -233,13 +485,13 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
         let ips: string[] = JSON.parse(resJson);
 
         if (!cb) return new GetAddrInfoReqWrap();
+        const fn = cb;
 
         if (ips.length === 0) {
-            setImmediate(() => cb(createError('ENOTFOUND', 'not found', hostname), "", 4));
+            setImmediate(() => fn(createError('ENOTFOUND', 'not found', hostname), '', 4));
             return new GetAddrInfoReqWrap();
         }
 
-        // Sorting logic: options.order > options.verbatim > defaultResultOrder
         let order = opts.order;
         if (order === undefined) {
             if (opts.verbatim === false) {
@@ -256,11 +508,7 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
                 const aIsV4 = !a.includes(':');
                 const bIsV4 = !b.includes(':');
                 if (aIsV4 === bIsV4) return 0;
-                if (order === 'ipv4first') {
-                    return aIsV4 ? -1 : 1;
-                } else {
-                    return aIsV4 ? 1 : -1;
-                }
+                return order === 'ipv4first' ? (aIsV4 ? -1 : 1) : (aIsV4 ? 1 : -1);
             });
         }
 
@@ -269,14 +517,17 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
                 address: ip,
                 family: ip.includes(':') ? 6 : 4
             }));
-            setImmediate(() => cb(null, addresses));
+            setImmediate(() => fn(null, addresses));
         } else {
             const ip = ips[0];
-            setImmediate(() => cb(null, ip, ip.includes(':') ? 6 : 4));
+            setImmediate(() => fn(null, ip, ip.includes(':') ? 6 : 4));
         }
-
-    } catch (e: any) {
-        if (cb) setImmediate(() => cb(createError('EAI_AGAIN', e.message || 'lookup failed', hostname), "", 4));
+    } catch (caught) {
+        if (cb) {
+            const fn = cb;
+            const msg = toErrorObject(caught as Error).message || 'lookup failed';
+            setImmediate(() => fn(createError('EAI_AGAIN', msg, hostname), '', 4));
+        }
     }
     return new GetAddrInfoReqWrap();
 }
@@ -284,68 +535,51 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
 // --------------------------------------------------------------------------
 // Lookup Service
 // --------------------------------------------------------------------------
-export function lookupService(address: string, port: number, callback: (err: Error | null, hostname: string, service: string) => void): any {
-    // 校验与 node:dns.lookupService 同序、同步抛出（lib/dns.js，Node v22）
+
+export function lookupService(address: string, port: number, callback: LookupServiceCallback): GetNameInfoReqWrap {
     if (arguments.length !== 3) {
-        const err: any = new TypeError(
-            'The "address", "port", and "callback" arguments must be specified');
-        err.code = 'ERR_MISSING_ARGS';
-        throw err;
+        throw makeDnsError(
+            'The "address", "port", and "callback" arguments must be specified',
+            'ERR_MISSING_ARGS',
+            TypeError
+        );
     }
     _validateLookupServiceInput(address, port);
     if (typeof callback !== 'function') {
-        const err: any = new TypeError(
-            `Callback must be a function. Received ${_inspect(callback)}`);
-        err.code = 'ERR_INVALID_CALLBACK';
-        throw err;
+        throw makeDnsError(
+            `Callback must be a function. Received ${_inspect(callback)}`,
+            'ERR_INVALID_CALLBACK',
+            TypeError
+        );
     }
-    port = +port;
+    const numericPort = +port;
     const done = trackRequest();
-    NitroDnsModule.lookupService(address, port).then(json => {
+    NitroDnsModule.lookupService(address, numericPort).then(json => {
         try {
-            const res = JSON.parse(json);
+            const res: LookupServiceResult = JSON.parse(json);
             callback(null, res.hostname, res.service);
         } finally { done(); }
-    }).catch((e: any) => {
+    }).catch(() => {
         try {
             const err = createError('ENOTFOUND', 'lookupService failed');
-            callback(err, "", "");
+            callback(err, '', '');
         } finally { done(); }
     });
     return new GetNameInfoReqWrap();
 }
 
-
 // --------------------------------------------------------------------------
 // Resolver Class
 // --------------------------------------------------------------------------
-let _globalServersOverride: string[] | null = null;
 
-class QueryReqWrap {}
+const _resolverOptionsMap = new WeakMap<Resolver, ResolverConfigPayload>();
+const _resolverServersMap = new WeakMap<Resolver, string[] | null>();
+const _resolverHandleMap = new WeakMap<Resolver, NitroResolver>();
 
-const RRTYPE_SYSCALL: Record<string, string> = {
-    A: 'queryA',
-    AAAA: 'queryAaaa',
-    ANY: 'queryAny',
-    CNAME: 'queryCname',
-    MX: 'queryMx',
-    NAPTR: 'queryNaptr',
-    NS: 'queryNs',
-    PTR: 'queryPtr',
-    SOA: 'querySoa',
-    SRV: 'querySrv',
-    TXT: 'queryTxt',
-    CAA: 'queryCaa',
-    TLSA: 'queryTlsa',
-};
-
-const _resolverOptionsMap = new WeakMap<object, Record<string, any>>();
-const _resolverServersMap = new WeakMap<object, string[] | null>();
-
-function _buildNitroResolver(options?: any, outConfig?: Record<string, any>): NitroResolver {
-    let configJson: string | undefined = undefined;
+function _buildNitroResolver(options?: ResolverOptions, outConfig?: ResolverConfigPayload): NitroResolver {
+    let configJson: string | undefined;
     if (typeof options === 'object' && options !== null) {
-        const config: any = {};
+        const config: ResolverConfigPayload = {};
         if (Array.isArray(options.servers) && options.servers.length > 0) config.servers = options.servers;
         if (typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0) config.timeout = options.timeout;
         if (typeof options.tries === 'number' && Number.isFinite(options.tries)) config.attempts = options.tries;
@@ -362,12 +596,13 @@ function _buildNitroResolver(options?: any, outConfig?: Record<string, any>): Ni
 export class Resolver {
     private _handle: NitroResolver;
 
-    constructor() {
-        const options: { servers?: string[], timeout?: number, tries?: number, maxTimeout?: number, cacheSize?: number } | undefined = arguments[0];
-        const cfg: Record<string, any> = {};
+    constructor(...args: [ResolverOptions?]) {
+        const options = args[0];
+        const cfg: ResolverConfigPayload = {};
         this._handle = _buildNitroResolver(options, cfg);
         _resolverOptionsMap.set(this, cfg);
         _resolverServersMap.set(this, null);
+        _resolverHandleMap.set(this, this._handle);
     }
 
     cancel(): void {
@@ -391,26 +626,23 @@ export class Resolver {
         } catch {
             const opts = _resolverOptionsMap.get(this) || {};
             this._handle = _buildNitroResolver({ ...opts, servers: validated });
+            _resolverHandleMap.set(this, this._handle);
         }
     }
 
     setLocalAddress(ipv4?: string, ipv6?: string): void {
         if (typeof ipv4 !== 'string') {
-            const err: any = new TypeError(`The "ipv4" argument must be of type string. Received ${ipv4 === undefined ? 'undefined' : typeof ipv4}`);
-            err.code = 'ERR_INVALID_ARG_TYPE';
-            throw err;
+            throw makeDnsError(
+                `The "ipv4" argument must be of type string. Received ${ipv4 === undefined ? 'undefined' : typeof ipv4}`,
+                'ERR_INVALID_ARG_TYPE',
+                TypeError
+            );
         }
         if (_isIP(ipv4) !== 4) {
-            const err: any = new TypeError('Invalid IP address.');
-            err.code = 'ERR_INVALID_ARG_VALUE';
-            throw err;
+            throw makeDnsError('Invalid IP address.', 'ERR_INVALID_ARG_VALUE', TypeError);
         }
-        if (ipv6 !== undefined) {
-            if (typeof ipv6 !== 'string' || _isIP(ipv6) !== 6) {
-                const err: any = new TypeError('Invalid IP address.');
-                err.code = 'ERR_INVALID_ARG_VALUE';
-                throw err;
-            }
+        if (ipv6 !== undefined && (typeof ipv6 !== 'string' || _isIP(ipv6) !== 6)) {
+            throw makeDnsError('Invalid IP address.', 'ERR_INVALID_ARG_VALUE', TypeError);
         }
         this._handle.setLocalAddress(ipv4, ipv6 || '::0');
     }
@@ -419,49 +651,56 @@ export class Resolver {
         this._handle.clearCache();
     }
 
-    resolve(hostname: string, rrtype: string = 'A', callback?: ResolveCallback): any {
+    resolve(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap;
+    resolve<K extends ResourceRecordType>(hostname: string, rrtype: K, callback: ResolveCallback<ResolveRecordMap[K]>): QueryReqWrap;
+    resolve(hostname: string, rrtype: string, callback: ResolveCallback): QueryReqWrap;
+    resolve(hostname: string, rrtype: string | ResolveCallback<never> = 'A', callback?: ResolveCallback<never>): QueryReqWrap {
         return resolveDispatch(this._handle, hostname, rrtype, callback);
     }
 
-    resolve4(hostname: string, options?: any, callback?: ResolveCallback): any {
-        let cb = callback || (typeof options === 'function' ? options : undefined);
-        let opts = (typeof options === 'object' && options !== null) ? options : {};
+    resolve4(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap;
+    resolve4(hostname: string, options: ResolveWithTtlOptions, callback: ResolveCallback<RecordWithTtl[]>): QueryReqWrap;
+    resolve4(hostname: string, options: ResolveOptions, callback: ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap;
+    resolve4(hostname: string, options?: ResolveOptions | ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>, callback?: ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap {
+        const cb = (callback || (typeof options === 'function' ? options : undefined)) as ResolveCallback<string[] | RecordWithTtl[]> | undefined;
+        const opts: ResolveOptions = (typeof options === 'object' && options !== null) ? options : {};
         return resolveHelperIp(this._handle.resolveipv4.bind(this._handle), hostname, opts, cb, 'queryA');
     }
 
-    resolve6(hostname: string, options?: any, callback?: ResolveCallback): any {
-        let cb = callback || (typeof options === 'function' ? options : undefined);
-        let opts = (typeof options === 'object' && options !== null) ? options : {};
+    resolve6(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap;
+    resolve6(hostname: string, options: ResolveWithTtlOptions, callback: ResolveCallback<RecordWithTtl[]>): QueryReqWrap;
+    resolve6(hostname: string, options: ResolveOptions, callback: ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap;
+    resolve6(hostname: string, options?: ResolveOptions | ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>, callback?: ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap {
+        const cb = (callback || (typeof options === 'function' ? options : undefined)) as ResolveCallback<string[] | RecordWithTtl[]> | undefined;
+        const opts: ResolveOptions = (typeof options === 'object' && options !== null) ? options : {};
         return resolveHelperIp(this._handle.resolveipv6.bind(this._handle), hostname, opts, cb, 'queryAaaa');
     }
 
-    resolveAny(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveAny.bind(this._handle), hostname, callback, undefined, 'queryAny'); }
-    resolveCname(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveCname.bind(this._handle), hostname, callback, undefined, 'queryCname'); }
-    resolveMx(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveMx.bind(this._handle), hostname, callback, undefined, 'queryMx'); }
-    resolveNaptr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveNaptr.bind(this._handle), hostname, callback, undefined, 'queryNaptr'); }
-    resolveNs(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveNs.bind(this._handle), hostname, callback, undefined, 'queryNs'); }
-    resolvePtr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolvePtr.bind(this._handle), hostname, callback, undefined, 'queryPtr'); }
-    resolveSoa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveSoa.bind(this._handle), hostname, callback, undefined, 'querySoa'); }
-    resolveSrv(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveSrv.bind(this._handle), hostname, callback, undefined, 'querySrv'); }
-    resolveCaa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveCaa.bind(this._handle), hostname, callback, undefined, 'queryCaa'); }
-    resolveTxt(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveTxt.bind(this._handle), hostname, callback, undefined, 'queryTxt'); }
-    resolveTlsa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveTlsa.bind(this._handle), hostname, callback, undefined, 'queryTlsa'); }
+    resolveAny(hostname: string, callback: ResolveCallback<AnyRecord[]>): QueryReqWrap { return resolveHelper(this._handle.resolveAny.bind(this._handle), hostname, callback, 'queryAny'); }
+    resolveCname(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap { return resolveHelper(this._handle.resolveCname.bind(this._handle), hostname, callback, 'queryCname'); }
+    resolveMx(hostname: string, callback: ResolveCallback<MxRecord[]>): QueryReqWrap { return resolveHelper(this._handle.resolveMx.bind(this._handle), hostname, callback, 'queryMx'); }
+    resolveNaptr(hostname: string, callback: ResolveCallback<NaptrRecord[]>): QueryReqWrap { return resolveHelper(this._handle.resolveNaptr.bind(this._handle), hostname, callback, 'queryNaptr'); }
+    resolveNs(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap { return resolveHelper(this._handle.resolveNs.bind(this._handle), hostname, callback, 'queryNs'); }
+    resolvePtr(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap { return resolveHelper(this._handle.resolvePtr.bind(this._handle), hostname, callback, 'queryPtr'); }
+    resolveSoa(hostname: string, callback: ResolveCallback<SoaRecord>): QueryReqWrap { return resolveHelper(this._handle.resolveSoa.bind(this._handle), hostname, callback, 'querySoa'); }
+    resolveSrv(hostname: string, callback: ResolveCallback<SrvRecord[]>): QueryReqWrap { return resolveHelper(this._handle.resolveSrv.bind(this._handle), hostname, callback, 'querySrv'); }
+    resolveCaa(hostname: string, callback: ResolveCallback<CaaRecord[]>): QueryReqWrap { return resolveHelper(this._handle.resolveCaa.bind(this._handle), hostname, callback, 'queryCaa'); }
+    resolveTxt(hostname: string, callback: ResolveCallback<string[][]>): QueryReqWrap { return resolveHelper(this._handle.resolveTxt.bind(this._handle), hostname, callback, 'queryTxt'); }
+    resolveTlsa(hostname: string, callback: ResolveCallback<TlsaRecord[]>): QueryReqWrap { return resolveHelper(this._handle.resolveTlsa.bind(this._handle), hostname, callback, 'queryTlsa'); }
 
-    reverse(ip: string, callback: ResolveCallback): any {
+    reverse(ip: string, callback: ResolveCallback<string[]>): QueryReqWrap {
         if (_isIP(ip) === 0) {
-            const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
-            err.code = 'EINVAL';
-            err.syscall = 'getHostByAddr';
-            err.hostname = ip;
-            throw err;
+            throw makeDnsError(`getHostByAddr EINVAL ${ip}`, 'EINVAL', Error, 'getHostByAddr', ip);
         }
-        return resolveHelper(this._handle.reverse.bind(this._handle), ip, callback, undefined, 'getHostByAddr');
+        return resolveHelper(this._handle.reverse.bind(this._handle), ip, callback, 'getHostByAddr');
     }
 }
 
 // --------------------------------------------------------------------------
 // Global Functions
 // --------------------------------------------------------------------------
+
+let _globalServersOverride: string[] | null = null;
 
 export function getServers(): string[] {
     if (_globalServersOverride !== null) return [..._globalServersOverride];
@@ -478,23 +717,10 @@ export function setServers(servers: string[]): void {
 }
 
 // --------------------------------------------------------------------------
-// 在途请求的 handle-ref（请求型）
+// Request Tracking & Error Normalization
 // --------------------------------------------------------------------------
-//
-// 本模块的原生请求是真异步：`resolve*` / `lookupService` 返回的 Promise 要等
-// Rust 侧查完才 settle。带有空闲退出语义的宿主 EventLoop 看不见这个在途请求，
-// 于是「脚本最后一个动作是 dns.resolve4(host, cb)」时 loop 会**先收泵** →
-// 回调静默丢失（实测：进程 exit 0，cb 根本不跑）。
-// Node 里没有这个问题：在途请求本身就是 loop 的活跃项。
-//
-// ⚠️ 实测澄清（2026-09-22）：`dns.lookup()` **不在此列** —— 它的原生方法是
-// **同步**返回 JSON 的（`NitroDnsModule.lookup()` 直接给字符串，没有 Promise），
-// 回调在调用栈里就跑完了，不需要登记。
-//
-// 用法：发起前 `const done = trackRequest()`，settle 后 `done()`（成功/失败都要，
-// 用 try/finally 包住回调，避免回调自己抛错时漏一次 release → 进程挂死）。
-function normalizeDnsError(err: any, syscall: string = 'queryA', hostname: string = ''): any {
-    if (!err || typeof err !== 'object') return err;
+
+function normalizeDnsError(err: DnsErrnoException, syscall: string = 'queryA', hostname: string = ''): DnsErrnoException {
     if (!err.code && typeof err.message === 'string') {
         const msg = err.message;
         if (/no record found/i.test(msg)) {
@@ -525,151 +751,184 @@ function trackRequest(): () => void {
     return () => ref.release();
 }
 
+// --------------------------------------------------------------------------
 // Resolve Helpers
+// --------------------------------------------------------------------------
+
 function resolveHelper<T>(
     promiseCall: (host: string) => Promise<string>,
     hostname: string,
-    callback?: ResolveCallback,
-    transform?: (data: any) => T,
+    callback?: ResolveCallback<T>,
     syscall: string = 'query'
-): QueryReqWrap | undefined {
-    if (!callback) return undefined;
+): QueryReqWrap {
+    if (!callback) return new QueryReqWrap();
     const p = promiseCall(hostname);
     const done = trackRequest();
     p.then(json => {
         try {
-            const data = JSON.parse(json);
-            callback(null, transform ? transform(data) : data);
+            const data: T = JSON.parse(json);
+            callback(null, data);
         } finally { done(); }
-    }).catch((err: any) => {
-        try { callback(normalizeDnsError(err, syscall, hostname), null); } finally { done(); }
+    }).catch((caught: Error) => {
+        try { callback(normalizeDnsError(toErrorObject(caught), syscall, hostname), null as never); } finally { done(); }
     });
     return new QueryReqWrap();
 }
 
-// Specialized helper for IPs with TTL support
 function resolveHelperIp(
     promiseCall: (host: string) => Promise<string>,
     hostname: string,
-    options: { ttl?: boolean },
-    callback?: ResolveCallback,
+    options: ResolveOptions,
+    callback?: ResolveCallback<string[] | RecordWithTtl[]>,
     syscall: string = 'queryA'
-): QueryReqWrap | undefined {
-    if (!callback) return undefined;
+): QueryReqWrap {
+    if (!callback) return new QueryReqWrap();
     const p = promiseCall(hostname);
     const done = trackRequest();
     p.then(json => {
         try {
-            const data = JSON.parse(json); // [{address, ttl, family}]
-            if (options && options.ttl) {
-                const result = data.map((d: any) => ({ address: d.address, ttl: d.ttl }));
+            const data: RawIpRecord[] = JSON.parse(json);
+            if (options.ttl) {
+                const result: RecordWithTtl[] = data.map(d => ({ address: d.address, ttl: d.ttl }));
                 callback(null, result);
             } else {
-                const result = data.map((d: any) => d.address);
+                const result: string[] = data.map(d => d.address);
                 callback(null, result);
             }
         } finally { done(); }
-    }).catch((err: any) => {
-        try { callback(normalizeDnsError(err, syscall, hostname), null); } finally { done(); }
+    }).catch((caught: Error) => {
+        try { callback(normalizeDnsError(toErrorObject(caught), syscall, hostname), null as never); } finally { done(); }
     });
     return new QueryReqWrap();
 }
 
+const RRTYPE_SYSCALL: Record<ResourceRecordType, string> = {
+    A: 'queryA',
+    AAAA: 'queryAaaa',
+    ANY: 'queryAny',
+    CNAME: 'queryCname',
+    MX: 'queryMx',
+    NAPTR: 'queryNaptr',
+    NS: 'queryNs',
+    PTR: 'queryPtr',
+    SOA: 'querySoa',
+    SRV: 'querySrv',
+    TXT: 'queryTxt',
+    CAA: 'queryCaa',
+    TLSA: 'queryTlsa',
+};
 
-function resolveDispatch(resolver: any, hostname: string, rrtype: string | ResolveCallback, callback?: ResolveCallback): QueryReqWrap | undefined {
-    let type = 'A';
-    let cb: any = callback;
+function isResourceRecordType(value: string): value is ResourceRecordType {
+    return Object.prototype.hasOwnProperty.call(RRTYPE_SYSCALL, value);
+}
+
+function resolveDispatch(
+    resolver: NitroDns | NitroResolver,
+    hostname: string,
+    rrtype: string | ResolveCallback<never>,
+    callback?: ResolveCallback<never>
+): QueryReqWrap {
+    let type: ResourceRecordType = 'A';
+    let cb: ResolveCallback<never> | undefined = callback;
     if (typeof rrtype === 'function') {
         cb = rrtype;
     } else if (rrtype !== undefined) {
-        if (typeof rrtype !== 'string' || !RRTYPE_SYSCALL[rrtype]) {
-            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`);
-            err.code = 'ERR_INVALID_ARG_VALUE';
-            throw err;
+        if (typeof rrtype !== 'string' || !isResourceRecordType(rrtype)) {
+            throw makeDnsError(
+                `The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`,
+                'ERR_INVALID_ARG_VALUE',
+                TypeError
+            );
         }
         type = rrtype;
     }
 
-    const r = (resolver as any);
     let p: Promise<string>;
-    const syscall = RRTYPE_SYSCALL[type] || 'queryA';
+    const syscall = RRTYPE_SYSCALL[type];
 
     switch (type) {
-        case 'A': p = r.resolve4 ? r.resolve4(hostname) : r.resolveipv4(hostname); break;
-        case 'AAAA': p = r.resolve6 ? r.resolve6(hostname) : r.resolveipv6(hostname); break;
-        case 'ANY': p = r.resolveAny(hostname); break;
-        case 'CNAME': p = r.resolveCname(hostname); break;
-        case 'MX': p = r.resolveMx(hostname); break;
-        case 'NAPTR': p = r.resolveNaptr(hostname); break;
-        case 'NS': p = r.resolveNs(hostname); break;
-        case 'PTR': p = r.resolvePtr(hostname); break;
-        case 'SOA': p = r.resolveSoa(hostname); break;
-        case 'SRV': p = r.resolveSrv(hostname); break;
-        case 'TXT': p = r.resolveTxt(hostname); break;
-        case 'CAA': p = r.resolveCaa(hostname); break;
-        case 'TLSA': p = r.resolveTlsa(hostname); break;
-        default: {
-            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(type)}`);
-            err.code = 'ERR_INVALID_ARG_VALUE';
-            throw err;
-        }
+        case 'A':
+            p = 'resolve4' in resolver ? resolver.resolve4(hostname) : resolver.resolveipv4(hostname);
+            break;
+        case 'AAAA':
+            p = 'resolve6' in resolver ? resolver.resolve6(hostname) : resolver.resolveipv6(hostname);
+            break;
+        case 'ANY': p = resolver.resolveAny(hostname); break;
+        case 'CNAME': p = resolver.resolveCname(hostname); break;
+        case 'MX': p = resolver.resolveMx(hostname); break;
+        case 'NAPTR': p = resolver.resolveNaptr(hostname); break;
+        case 'NS': p = resolver.resolveNs(hostname); break;
+        case 'PTR': p = resolver.resolvePtr(hostname); break;
+        case 'SOA': p = resolver.resolveSoa(hostname); break;
+        case 'SRV': p = resolver.resolveSrv(hostname); break;
+        case 'TXT': p = resolver.resolveTxt(hostname); break;
+        case 'CAA': p = resolver.resolveCaa(hostname); break;
+        case 'TLSA': p = resolver.resolveTlsa(hostname); break;
     }
 
     if (cb) {
+        const fn = cb;
         const done = trackRequest();
         p.then(s => {
             try {
-                let res = JSON.parse(s);
-                if ((type === 'A' || type === 'AAAA') && Array.isArray(res) && res.length > 0 && typeof res[0] === 'object') {
-                    res = res.map((r: any) => r.address);
+                const parsed: ResolveResultValue | RawIpRecord[] = JSON.parse(s);
+                let res: ResolveResultValue;
+                if ((type === 'A' || type === 'AAAA') && Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null && 'address' in parsed[0]) {
+                    res = (parsed as RawIpRecord[]).map(item => item.address);
+                } else {
+                    res = parsed as ResolveResultValue;
                 }
-                cb(null, res)
+                fn(null, res as never);
             } finally { done(); }
-        }).catch((e: any) => {
-            try { cb(normalizeDnsError(e, syscall, hostname), null); } finally { done(); }
+        }).catch((caught: Error) => {
+            try { fn(normalizeDnsError(toErrorObject(caught), syscall, hostname), null as never); } finally { done(); }
         });
     }
     return new QueryReqWrap();
 }
 
-
-export function resolve(hostname: string, rrtype: string = 'A', callback?: ResolveCallback): any {
+export function resolve(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap;
+export function resolve<K extends ResourceRecordType>(hostname: string, rrtype: K, callback: ResolveCallback<ResolveRecordMap[K]>): QueryReqWrap;
+export function resolve(hostname: string, rrtype: string, callback: ResolveCallback): QueryReqWrap;
+export function resolve(hostname: string, rrtype: string | ResolveCallback<never> = 'A', callback?: ResolveCallback<never>): QueryReqWrap {
     return resolveDispatch(NitroDnsModule, hostname, rrtype, callback);
 }
 
-export function resolve4(hostname: string, options?: any, callback?: ResolveCallback): any {
-    let cb = callback || (typeof options === 'function' ? options : undefined);
-    let opts = (typeof options === 'object' && options !== null) ? options : {};
+export function resolve4(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap;
+export function resolve4(hostname: string, options: ResolveWithTtlOptions, callback: ResolveCallback<RecordWithTtl[]>): QueryReqWrap;
+export function resolve4(hostname: string, options: ResolveOptions, callback: ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap;
+export function resolve4(hostname: string, options?: ResolveOptions | ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>, callback?: ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap {
+    const cb = (callback || (typeof options === 'function' ? options : undefined)) as ResolveCallback<string[] | RecordWithTtl[]> | undefined;
+    const opts: ResolveOptions = (typeof options === 'object' && options !== null) ? options : {};
     return resolveHelperIp(NitroDnsModule.resolve4.bind(NitroDnsModule), hostname, opts, cb, 'queryA');
 }
 
-export function resolve6(hostname: string, options?: any, callback?: ResolveCallback): any {
-    let cb = callback || (typeof options === 'function' ? options : undefined);
-    let opts = (typeof options === 'object' && options !== null) ? options : {};
+export function resolve6(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap;
+export function resolve6(hostname: string, options: ResolveWithTtlOptions, callback: ResolveCallback<RecordWithTtl[]>): QueryReqWrap;
+export function resolve6(hostname: string, options: ResolveOptions, callback: ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap;
+export function resolve6(hostname: string, options?: ResolveOptions | ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>, callback?: ResolveCallback<string[]> | ResolveCallback<RecordWithTtl[]> | ResolveCallback<string[] | RecordWithTtl[]>): QueryReqWrap {
+    const cb = (callback || (typeof options === 'function' ? options : undefined)) as ResolveCallback<string[] | RecordWithTtl[]> | undefined;
+    const opts: ResolveOptions = (typeof options === 'object' && options !== null) ? options : {};
     return resolveHelperIp(NitroDnsModule.resolve6.bind(NitroDnsModule), hostname, opts, cb, 'queryAaaa');
 }
 
-export function resolveAny(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname, callback, undefined, 'queryAny'); }
-export function resolveCname(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname, callback, undefined, 'queryCname'); }
-export function resolveMx(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname, callback, undefined, 'queryMx'); }
-export function resolveNaptr(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname, callback, undefined, 'queryNaptr'); }
-export function resolveNs(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname, callback, undefined, 'queryNs'); }
-export function resolvePtr(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname, callback, undefined, 'queryPtr'); }
-export function resolveSoa(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname, callback, undefined, 'querySoa'); }
-export function resolveSrv(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname, callback, undefined, 'querySrv'); }
-export function resolveCaa(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname, callback, undefined, 'queryCaa'); }
-export function resolveTxt(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname, callback, undefined, 'queryTxt'); }
-export function resolveTlsa(hostname: string, callback: ResolveCallback): any { return resolveHelper(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname, callback, undefined, 'queryTlsa'); }
+export function resolveAny(hostname: string, callback: ResolveCallback<AnyRecord[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname, callback, 'queryAny'); }
+export function resolveCname(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname, callback, 'queryCname'); }
+export function resolveMx(hostname: string, callback: ResolveCallback<MxRecord[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname, callback, 'queryMx'); }
+export function resolveNaptr(hostname: string, callback: ResolveCallback<NaptrRecord[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname, callback, 'queryNaptr'); }
+export function resolveNs(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname, callback, 'queryNs'); }
+export function resolvePtr(hostname: string, callback: ResolveCallback<string[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname, callback, 'queryPtr'); }
+export function resolveSoa(hostname: string, callback: ResolveCallback<SoaRecord>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname, callback, 'querySoa'); }
+export function resolveSrv(hostname: string, callback: ResolveCallback<SrvRecord[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname, callback, 'querySrv'); }
+export function resolveCaa(hostname: string, callback: ResolveCallback<CaaRecord[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname, callback, 'queryCaa'); }
+export function resolveTxt(hostname: string, callback: ResolveCallback<string[][]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname, callback, 'queryTxt'); }
+export function resolveTlsa(hostname: string, callback: ResolveCallback<TlsaRecord[]>): QueryReqWrap { return resolveHelper(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname, callback, 'queryTlsa'); }
 
-export function reverse(ip: string, callback: ResolveCallback): any {
+export function reverse(ip: string, callback: ResolveCallback<string[]>): QueryReqWrap {
     if (_isIP(ip) === 0) {
-        const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
-        err.code = 'EINVAL';
-        err.syscall = 'getHostByAddr';
-        err.hostname = ip;
-        throw err;
+        throw makeDnsError(`getHostByAddr EINVAL ${ip}`, 'EINVAL', Error, 'getHostByAddr', ip);
     }
-    return resolveHelper(NitroDnsModule.reverse.bind(NitroDnsModule), ip, callback, undefined, 'getHostByAddr');
+    return resolveHelper(NitroDnsModule.reverse.bind(NitroDnsModule), ip, callback, 'getHostByAddr');
 }
 
 export function setNativeInterceptionEnabled(enabled: boolean): void {
@@ -695,154 +954,182 @@ export function setCachePolicy(policy: CachePolicy, staleTtl: number = 3600): vo
 // --------------------------------------------------------------------------
 // Promises API
 // --------------------------------------------------------------------------
-// ⚠️ 这两个是**第二个入口面**（promises 面），与回调面（resolveHelper /
-// resolveHelperIp / resolveDispatch / lookupService）走的是同一批原生请求，
-// 所以同样必须登记 handle-ref —— 否则在途请求顶不住 loop、promise 永不 settle、
-// 进程静默 exit 0。
-// 用 try/finally：回调（这里是 await）自己抛错时也不能漏一次 release。
-async function handlePromise(fn: (h: string) => Promise<string>, host: string, syscall: string = 'query') {
+
+async function handlePromise<T>(fn: (h: string) => Promise<string>, host: string, syscall: string = 'query'): Promise<T> {
     const done = trackRequest();
     try {
-        return JSON.parse(await fn(host));
-    } catch (e: any) { throw normalizeDnsError(e, syscall, host); } finally { done(); }
+        return JSON.parse(await fn(host)) as T;
+    } catch (caught) {
+        throw normalizeDnsError(toErrorObject(caught as Error), syscall, host);
+    } finally { done(); }
 }
-async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string, options?: any, syscall: string = 'queryA') {
+
+async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string, options?: ResolveOptions, syscall: string = 'queryA'): Promise<string[] | RecordWithTtl[]> {
     const done = trackRequest();
     try {
         const json = await fn(host);
-        const data = JSON.parse(json);
+        const data: RawIpRecord[] = JSON.parse(json);
         if (options && options.ttl) {
-            return data.map((d: any) => ({ address: d.address, ttl: d.ttl }));
+            return data.map(d => ({ address: d.address, ttl: d.ttl }));
         }
-        return data.map((d: any) => d.address);
-    } catch (e: any) { throw normalizeDnsError(e, syscall, host); } finally { done(); }
+        return data.map(d => d.address);
+    } catch (caught) {
+        throw normalizeDnsError(toErrorObject(caught as Error), syscall, host);
+    } finally { done(); }
 }
 
-
-const _promiseResolverMap = new WeakMap<object, Resolver>();
+const _promiseResolverMap = new WeakMap<ResolverPromises, Resolver>();
 
 export class ResolverPromises {
-    private _handle: any;
-    constructor() {
-        const resolverOrOptions: any = arguments[0];
-        const r = resolverOrOptions && typeof resolverOrOptions._handle === 'object'
+    private _handle: NitroResolver;
+
+    constructor(...args: [(Resolver | ResolverOptions)?]) {
+        const resolverOrOptions = args[0];
+        const r = resolverOrOptions instanceof Resolver
             ? resolverOrOptions
-            : new (Resolver as any)(resolverOrOptions);
+            : new Resolver(resolverOrOptions);
         _promiseResolverMap.set(this, r);
-        this._handle = (r as any)._handle;
+        this._handle = _resolverHandleMap.get(r)!;
     }
 
-    getServers() { return _promiseResolverMap.get(this)!.getServers(); }
-    setServers(s: string[]) { _promiseResolverMap.get(this)!.setServers(s); }
-    setLocalAddress(ipv4?: string, ipv6?: string) { _promiseResolverMap.get(this)!.setLocalAddress(ipv4, ipv6); }
-    cancel() { _promiseResolverMap.get(this)!.cancel(); }
-    clearCache() { _promiseResolverMap.get(this)!.clearCache(); }
+    getServers(): string[] { return _promiseResolverMap.get(this)!.getServers(); }
+    setServers(s: string[]): void { _promiseResolverMap.get(this)!.setServers(s); }
+    setLocalAddress(ipv4?: string, ipv6?: string): void { _promiseResolverMap.get(this)!.setLocalAddress(ipv4, ipv6); }
+    cancel(): void { _promiseResolverMap.get(this)!.cancel(); }
+    clearCache(): void { _promiseResolverMap.get(this)!.clearCache(); }
 
-    resolve(hostname: string, rrtype: string = 'A') {
-        if (rrtype !== undefined && (typeof rrtype !== 'string' || !RRTYPE_SYSCALL[rrtype])) {
-            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`);
-            err.code = 'ERR_INVALID_ARG_VALUE';
-            throw err;
+    resolve(hostname: string): Promise<string[]>;
+    resolve<K extends ResourceRecordType>(hostname: string, rrtype: K): Promise<ResolveRecordMap[K]>;
+    resolve(hostname: string, rrtype?: string): Promise<ResolveResultValue>;
+    resolve(hostname: string, rrtype: string = 'A'): Promise<ResolveResultValue> {
+        if (rrtype !== undefined && (typeof rrtype !== 'string' || !isResourceRecordType(rrtype))) {
+            throw makeDnsError(
+                `The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`,
+                'ERR_INVALID_ARG_VALUE',
+                TypeError
+            );
         }
         const r = _promiseResolverMap.get(this)!;
-        return new Promise((res, rej) => r.resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d)));
+        return new Promise((res, rej) => r.resolve(hostname, rrtype, (e, d) => e ? rej(e) : res(d)));
     }
-    resolve4(hostname: string, options?: any) { return handlePromiseIp((h) => (_promiseResolverMap.get(this) as any)._handle.resolveipv4(h), hostname, options, 'queryA'); }
-    resolve6(hostname: string, options?: any) { return handlePromiseIp((h) => (_promiseResolverMap.get(this) as any)._handle.resolveipv6(h), hostname, options, 'queryAaaa'); }
 
-    resolveAny(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveAny(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveCname(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveCname(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveMx(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveMx(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveNaptr(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveNaptr(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveNs(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveNs(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolvePtr(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolvePtr(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveSoa(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveSoa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveSrv(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveSrv(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveCaa(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveCaa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveTxt(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveTxt(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveTlsa(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveTlsa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    reverse(ip: string) {
+    resolve4(hostname: string): Promise<string[]>;
+    resolve4(hostname: string, options: ResolveWithTtlOptions): Promise<RecordWithTtl[]>;
+    resolve4(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]>;
+    resolve4(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]> {
+        return handlePromiseIp((h) => this._handle.resolveipv4(h), hostname, options, 'queryA');
+    }
+
+    resolve6(hostname: string): Promise<string[]>;
+    resolve6(hostname: string, options: ResolveWithTtlOptions): Promise<RecordWithTtl[]>;
+    resolve6(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]>;
+    resolve6(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]> {
+        return handlePromiseIp((h) => this._handle.resolveipv6(h), hostname, options, 'queryAaaa');
+    }
+
+    resolveAny(hostname: string): Promise<AnyRecord[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveAny(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveCname(hostname: string): Promise<string[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveCname(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveMx(hostname: string): Promise<MxRecord[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveMx(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveNaptr(hostname: string): Promise<NaptrRecord[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveNaptr(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveNs(hostname: string): Promise<string[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveNs(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolvePtr(hostname: string): Promise<string[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolvePtr(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveSoa(hostname: string): Promise<SoaRecord> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveSoa(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveSrv(hostname: string): Promise<SrvRecord[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveSrv(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveCaa(hostname: string): Promise<CaaRecord[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveCaa(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveTxt(hostname: string): Promise<string[][]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveTxt(hostname, (e, d) => e ? rej(e) : res(d))); }
+    resolveTlsa(hostname: string): Promise<TlsaRecord[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveTlsa(hostname, (e, d) => e ? rej(e) : res(d))); }
+
+    reverse(ip: string): Promise<string[]> {
         if (_isIP(ip) === 0) {
-            const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
-            err.code = 'EINVAL';
-            err.syscall = 'getHostByAddr';
-            err.hostname = ip;
-            return Promise.reject(err);
+            return Promise.reject(makeDnsError(`getHostByAddr EINVAL ${ip}`, 'EINVAL', Error, 'getHostByAddr', ip));
         }
         const r = _promiseResolverMap.get(this)!;
-        return new Promise((res, rej) => r.reverse(ip, (e: any, d: any) => e ? rej(e) : res(d)));
+        return new Promise((res, rej) => r.reverse(ip, (e, d) => e ? rej(e) : res(d)));
     }
 }
 
+function lookupPromise(hostname: string, family?: number): Promise<LookupAddress>;
+function lookupPromise(hostname: string, options: LookupAllOptions): Promise<LookupAddress[]>;
+function lookupPromise(hostname: string, options: LookupOneOptions): Promise<LookupAddress>;
+function lookupPromise(hostname: string, options?: number | LookupOptions): Promise<LookupAddress | LookupAddress[]>;
+function lookupPromise(hostname: string, options?: number | LookupOptions): Promise<LookupAddress | LookupAddress[]> {
+    _validateLookupFamily(options);
+    return new Promise((res, rej) => {
+        const cb: LookupCallback = (err, address, family) => {
+            if (err) return rej(err);
+            if (Array.isArray(address)) {
+                return res(address);
+            }
+            return res({ address, family: family ?? 4 });
+        };
+        lookup(hostname, (options ?? {}) as LookupOptions, cb);
+    });
+}
+
+function resolvePromise(hostname: string): Promise<string[]>;
+function resolvePromise<K extends ResourceRecordType>(hostname: string, rrtype: K): Promise<ResolveRecordMap[K]>;
+function resolvePromise(hostname: string, rrtype?: string): Promise<ResolveResultValue>;
+function resolvePromise(hostname: string, rrtype: string = 'A'): Promise<ResolveResultValue> {
+    if (rrtype !== undefined && (typeof rrtype !== 'string' || !isResourceRecordType(rrtype))) {
+        throw makeDnsError(
+            `The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`,
+            'ERR_INVALID_ARG_VALUE',
+            TypeError
+        );
+    }
+    return new Promise((res, rej) => resolve(hostname, rrtype, (e, d) => e ? rej(e) : res(d)));
+}
+
+function resolve4Promise(hostname: string): Promise<string[]>;
+function resolve4Promise(hostname: string, options: ResolveWithTtlOptions): Promise<RecordWithTtl[]>;
+function resolve4Promise(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]>;
+function resolve4Promise(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]> {
+    return new Promise((res, rej) => resolve4(hostname, options || {}, (e, d) => e ? rej(e) : res(d)));
+}
+
+function resolve6Promise(hostname: string): Promise<string[]>;
+function resolve6Promise(hostname: string, options: ResolveWithTtlOptions): Promise<RecordWithTtl[]>;
+function resolve6Promise(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]>;
+function resolve6Promise(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]> {
+    return new Promise((res, rej) => resolve6(hostname, options || {}, (e, d) => e ? rej(e) : res(d)));
+}
 
 export const promises = {
     getDefaultResultOrder,
     setDefaultResultOrder,
     getServers,
     setServers,
-    lookup: (hostname: string, options?: any) => {
-        if (typeof options === 'number') {
-            if (options !== 0 && options !== 4 && options !== 6) {
-                const err: any = new TypeError(`The argument 'family' must be one of: 0, 4, 6. Received ${_inspect(options)}`);
-                err.code = 'ERR_INVALID_ARG_VALUE';
-                throw err;
-            }
-        } else if (typeof options === 'object' && options !== null && options.family !== undefined) {
-            if (options.family !== 0 && options.family !== 4 && options.family !== 6) {
-                const err: any = new TypeError(`The property 'options.family' must be one of: 0, 4, 6. Received ${_inspect(options.family)}`);
-                err.code = 'ERR_INVALID_ARG_VALUE';
-                throw err;
-            }
-        }
-        return new Promise((res, rej) => lookup(hostname, options, (err, address, family) => {
-            if (err) return rej(err);
-            if (options && typeof options === 'object' && options.all) {
-                return res(address as any);
-            }
-            return res({ address, family } as any);
-        }));
-    },
-    lookupService: (address: string, port: number) => {
-        // 与 Node 的 promises.lookupService 一致：输入校验**同步抛出**（在创建
-        // Promise 之前），见 node:internal/dns/promises 的 lookupService
+    lookup: lookupPromise,
+    lookupService: (address: string, port: number): Promise<LookupServiceResult> => {
         _validateLookupServiceInput(address, port);
-        return new Promise((res, rej) => lookupService(address, +port, (err, hostname, service) => err ? rej(err) : res({ hostname, service } as any)));
+        return new Promise((res, rej) => {
+            lookupService(address, +port, (err, hostname, service) => err ? rej(err) : res({ hostname, service }));
+        });
     },
-    resolve: (hostname: string, rrtype: string = 'A') => {
-        if (rrtype !== undefined && (typeof rrtype !== 'string' || !RRTYPE_SYSCALL[rrtype])) {
-            const err: any = new TypeError(`The argument 'rrtype' is invalid. Received ${_inspect(rrtype)}`);
-            err.code = 'ERR_INVALID_ARG_VALUE';
-            throw err;
-        }
-        return new Promise((res, rej) => resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d)));
-    },
-    resolve4: async (hostname: string, options?: any) => new Promise((res, rej) => resolve4(hostname, options, (e: any, d: any) => e ? rej(e) : res(d))),
-    resolve6: async (hostname: string, options?: any) => new Promise((res, rej) => resolve6(hostname, options, (e: any, d: any) => e ? rej(e) : res(d))),
-    resolveAny: async (hostname: string) => handlePromise(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname, 'queryAny'),
-    resolveCname: async (hostname: string) => handlePromise(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname, 'queryCname'),
-    resolveMx: async (hostname: string) => handlePromise(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname, 'queryMx'),
-    resolveNaptr: async (hostname: string) => handlePromise(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname, 'queryNaptr'),
-    resolveNs: async (hostname: string) => handlePromise(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname, 'queryNs'),
-    resolvePtr: async (hostname: string) => handlePromise(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname, 'queryPtr'),
-    resolveSoa: async (hostname: string) => handlePromise(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname, 'querySoa'),
-    resolveSrv: async (hostname: string) => handlePromise(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname, 'querySrv'),
-    resolveCaa: async (hostname: string) => handlePromise(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname, 'queryCaa'),
-    resolveTxt: async (hostname: string) => handlePromise(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname, 'queryTxt'),
-    resolveTlsa: async (hostname: string) => handlePromise(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname, 'queryTlsa'),
-    reverse: async (ip: string) => {
+    resolve: resolvePromise,
+    resolve4: resolve4Promise,
+    resolve6: resolve6Promise,
+    resolveAny: (hostname: string): Promise<AnyRecord[]> => handlePromise<AnyRecord[]>(NitroDnsModule.resolveAny.bind(NitroDnsModule), hostname, 'queryAny'),
+    resolveCname: (hostname: string): Promise<string[]> => handlePromise<string[]>(NitroDnsModule.resolveCname.bind(NitroDnsModule), hostname, 'queryCname'),
+    resolveMx: (hostname: string): Promise<MxRecord[]> => handlePromise<MxRecord[]>(NitroDnsModule.resolveMx.bind(NitroDnsModule), hostname, 'queryMx'),
+    resolveNaptr: (hostname: string): Promise<NaptrRecord[]> => handlePromise<NaptrRecord[]>(NitroDnsModule.resolveNaptr.bind(NitroDnsModule), hostname, 'queryNaptr'),
+    resolveNs: (hostname: string): Promise<string[]> => handlePromise<string[]>(NitroDnsModule.resolveNs.bind(NitroDnsModule), hostname, 'queryNs'),
+    resolvePtr: (hostname: string): Promise<string[]> => handlePromise<string[]>(NitroDnsModule.resolvePtr.bind(NitroDnsModule), hostname, 'queryPtr'),
+    resolveSoa: (hostname: string): Promise<SoaRecord> => handlePromise<SoaRecord>(NitroDnsModule.resolveSoa.bind(NitroDnsModule), hostname, 'querySoa'),
+    resolveSrv: (hostname: string): Promise<SrvRecord[]> => handlePromise<SrvRecord[]>(NitroDnsModule.resolveSrv.bind(NitroDnsModule), hostname, 'querySrv'),
+    resolveCaa: (hostname: string): Promise<CaaRecord[]> => handlePromise<CaaRecord[]>(NitroDnsModule.resolveCaa.bind(NitroDnsModule), hostname, 'queryCaa'),
+    resolveTxt: (hostname: string): Promise<string[][]> => handlePromise<string[][]>(NitroDnsModule.resolveTxt.bind(NitroDnsModule), hostname, 'queryTxt'),
+    resolveTlsa: (hostname: string): Promise<TlsaRecord[]> => handlePromise<TlsaRecord[]>(NitroDnsModule.resolveTlsa.bind(NitroDnsModule), hostname, 'queryTlsa'),
+    reverse: async (ip: string): Promise<string[]> => {
         if (_isIP(ip) === 0) {
-            const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
-            err.code = 'EINVAL';
-            err.syscall = 'getHostByAddr';
-            err.hostname = ip;
-            throw err;
+            throw makeDnsError(`getHostByAddr EINVAL ${ip}`, 'EINVAL', Error, 'getHostByAddr', ip);
         }
-        return handlePromise(NitroDnsModule.reverse.bind(NitroDnsModule), ip, 'getHostByAddr');
+        return handlePromise<string[]>(NitroDnsModule.reverse.bind(NitroDnsModule), ip, 'getHostByAddr');
     },
 
-    clearCache: async () => NitroDnsModule.clearCache(),
-    setCacheSize: async (size: number) => NitroDnsModule.setCacheSize(size),
-    setCachePolicy: async (policy: CachePolicy, staleTtl: number = 3600) => NitroDnsModule.setCachePolicy(policy, staleTtl),
+    clearCache: async (): Promise<void> => NitroDnsModule.clearCache(),
+    setCacheSize: async (size: number): Promise<void> => NitroDnsModule.setCacheSize(size),
+    setCachePolicy: async (policy: CachePolicy, staleTtl: number = 3600): Promise<void> => NitroDnsModule.setCachePolicy(policy, staleTtl),
 
     Resolver: ResolverPromises
 };
