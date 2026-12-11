@@ -185,6 +185,7 @@ function _validateServers(servers: unknown): string[] {
     return out;
 }
 class GetAddrInfoReqWrap {}
+class GetNameInfoReqWrap {}
 
 // --------------------------------------------------------------------------
 export function lookup(hostname: string, options?: number | LookupOptions | LookupCallback, callback?: LookupCallback): any {
@@ -196,7 +197,7 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
     } else if (typeof options === 'number') {
         opts = { family: options };
         if (typeof callback === 'function') cb = callback;
-    } else if (typeof options === 'object') {
+    } else if (typeof options === 'object' && options !== null) {
         opts = options;
         if (typeof callback === 'function') cb = callback;
     } else {
@@ -212,14 +213,17 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
         throw err;
     }
 
-    // Match Node.js lib/dns.js: IP literals bypass DNS resolution and return immediately
+    // Match Node.js lib/dns.js: IP literals bypass DNS resolution and return immediately (async callback)
     const ipFamily = _isIP(hostname);
     if (ipFamily !== 0) {
-        if (!cb) return new GetAddrInfoReqWrap();
-        if (opts.all) {
-            cb(null, [{ address: hostname, family: ipFamily }]);
-        } else {
-            cb(null, hostname, ipFamily);
+        if (cb) {
+            setImmediate(() => {
+                if (opts.all) {
+                    cb(null, [{ address: hostname, family: ipFamily }]);
+                } else {
+                    cb(null, hostname, ipFamily);
+                }
+            });
         }
         return new GetAddrInfoReqWrap();
     }
@@ -231,8 +235,8 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
         if (!cb) return new GetAddrInfoReqWrap();
 
         if (ips.length === 0) {
-            cb(createError('ENOTFOUND', 'not found', hostname), "", 4);
-            return;
+            setImmediate(() => cb(createError('ENOTFOUND', 'not found', hostname), "", 4));
+            return new GetAddrInfoReqWrap();
         }
 
         // Sorting logic: options.order > options.verbatim > defaultResultOrder
@@ -265,14 +269,14 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
                 address: ip,
                 family: ip.includes(':') ? 6 : 4
             }));
-            cb(null, addresses);
+            setImmediate(() => cb(null, addresses));
         } else {
             const ip = ips[0];
-            cb(null, ip, ip.includes(':') ? 6 : 4);
+            setImmediate(() => cb(null, ip, ip.includes(':') ? 6 : 4));
         }
 
     } catch (e: any) {
-        if (cb) cb(createError('EAI_AGAIN', e.message || 'lookup failed', hostname), "", 4);
+        if (cb) setImmediate(() => cb(createError('EAI_AGAIN', e.message || 'lookup failed', hostname), "", 4));
     }
     return new GetAddrInfoReqWrap();
 }
@@ -280,7 +284,7 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
 // --------------------------------------------------------------------------
 // Lookup Service
 // --------------------------------------------------------------------------
-export function lookupService(address: string, port: number, callback: (err: Error | null, hostname: string, service: string) => void): void {
+export function lookupService(address: string, port: number, callback: (err: Error | null, hostname: string, service: string) => void): any {
     // 校验与 node:dns.lookupService 同序、同步抛出（lib/dns.js，Node v22）
     if (arguments.length !== 3) {
         const err: any = new TypeError(
@@ -308,6 +312,7 @@ export function lookupService(address: string, port: number, callback: (err: Err
             callback(err, "", "");
         } finally { done(); }
     });
+    return new GetNameInfoReqWrap();
 }
 
 
@@ -334,52 +339,58 @@ const RRTYPE_SYSCALL: Record<string, string> = {
     TLSA: 'queryTlsa',
 };
 
+const _resolverOptionsMap = new WeakMap<object, Record<string, any>>();
+const _resolverServersMap = new WeakMap<object, string[] | null>();
+
+function _buildNitroResolver(options?: any, outConfig?: Record<string, any>): NitroResolver {
+    let configJson: string | undefined = undefined;
+    if (typeof options === 'object' && options !== null) {
+        const config: any = {};
+        if (Array.isArray(options.servers) && options.servers.length > 0) config.servers = options.servers;
+        if (typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0) config.timeout = options.timeout;
+        if (typeof options.tries === 'number' && Number.isFinite(options.tries)) config.attempts = options.tries;
+        if (typeof options.maxTimeout === 'number' && Number.isFinite(options.maxTimeout)) config.maxTimeout = options.maxTimeout;
+        if (typeof options.cacheSize === 'number' && Number.isFinite(options.cacheSize)) config.cacheSize = options.cacheSize;
+        if (outConfig) Object.assign(outConfig, config);
+        if (Object.keys(config).length > 0) {
+            configJson = JSON.stringify(config);
+        }
+    }
+    return NitroDnsModule.createResolver(configJson);
+}
+
 export class Resolver {
-    private _nitroResolver: NitroResolver;
-    private _options: Record<string, any> = {};
-    private _customServers: string[] | null = null;
+    private _handle: NitroResolver;
 
     constructor() {
         const options: { servers?: string[], timeout?: number, tries?: number, maxTimeout?: number, cacheSize?: number } | undefined = arguments[0];
-        this._nitroResolver = this._buildResolver(options);
-    }
-
-    private _buildResolver(options?: any): NitroResolver {
-        let configJson: string | undefined = undefined;
-        if (typeof options === 'object' && options !== null) {
-            const config: any = {};
-            if (Array.isArray(options.servers) && options.servers.length > 0) config.servers = options.servers;
-            if (typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0) config.timeout = options.timeout;
-            if (typeof options.tries === 'number' && Number.isFinite(options.tries)) config.attempts = options.tries;
-            if (typeof options.maxTimeout === 'number' && Number.isFinite(options.maxTimeout)) config.maxTimeout = options.maxTimeout;
-            if (typeof options.cacheSize === 'number' && Number.isFinite(options.cacheSize)) config.cacheSize = options.cacheSize;
-            this._options = config;
-            if (Object.keys(config).length > 0) {
-                configJson = JSON.stringify(config);
-            }
-        }
-        return NitroDnsModule.createResolver(configJson);
+        const cfg: Record<string, any> = {};
+        this._handle = _buildNitroResolver(options, cfg);
+        _resolverOptionsMap.set(this, cfg);
+        _resolverServersMap.set(this, null);
     }
 
     cancel(): void {
-        this._nitroResolver.cancel();
+        this._handle.cancel();
     }
 
     getServers(): string[] {
-        if (Array.isArray(this._customServers)) return [...this._customServers];
-        return _formatServerList(JSON.parse(this._nitroResolver.getServers()));
+        const custom = _resolverServersMap.get(this);
+        if (Array.isArray(custom)) return [...custom];
+        return _formatServerList(JSON.parse(this._handle.getServers()));
     }
 
     setServers(servers: string[]): void {
         const validated = _validateServers(servers);
-        this._customServers = [...validated];
+        _resolverServersMap.set(this, [...validated]);
         if (validated.length === 0) {
             return;
         }
         try {
-            this._nitroResolver.setServers(JSON.stringify(validated));
+            this._handle.setServers(JSON.stringify(validated));
         } catch {
-            this._nitroResolver = this._buildResolver({ ...this._options, servers: validated });
+            const opts = _resolverOptionsMap.get(this) || {};
+            this._handle = _buildNitroResolver({ ...opts, servers: validated });
         }
     }
 
@@ -401,40 +412,40 @@ export class Resolver {
                 throw err;
             }
         }
-        this._nitroResolver.setLocalAddress(ipv4, ipv6 || '::0');
+        this._handle.setLocalAddress(ipv4, ipv6 || '::0');
     }
 
     clearCache(): void {
-        this._nitroResolver.clearCache();
+        this._handle.clearCache();
     }
 
     resolve(hostname: string, rrtype: string = 'A', callback?: ResolveCallback): any {
-        return resolveDispatch(this._nitroResolver, hostname, rrtype, callback);
+        return resolveDispatch(this._handle, hostname, rrtype, callback);
     }
 
     resolve4(hostname: string, options?: any, callback?: ResolveCallback): any {
         let cb = callback || (typeof options === 'function' ? options : undefined);
         let opts = (typeof options === 'object' && options !== null) ? options : {};
-        return resolveHelperIp(this._nitroResolver.resolveipv4.bind(this._nitroResolver), hostname, opts, cb, 'queryA');
+        return resolveHelperIp(this._handle.resolveipv4.bind(this._handle), hostname, opts, cb, 'queryA');
     }
 
     resolve6(hostname: string, options?: any, callback?: ResolveCallback): any {
         let cb = callback || (typeof options === 'function' ? options : undefined);
         let opts = (typeof options === 'object' && options !== null) ? options : {};
-        return resolveHelperIp(this._nitroResolver.resolveipv6.bind(this._nitroResolver), hostname, opts, cb, 'queryAaaa');
+        return resolveHelperIp(this._handle.resolveipv6.bind(this._handle), hostname, opts, cb, 'queryAaaa');
     }
 
-    resolveAny(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveAny.bind(this._nitroResolver), hostname, callback, undefined, 'queryAny'); }
-    resolveCname(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveCname.bind(this._nitroResolver), hostname, callback, undefined, 'queryCname'); }
-    resolveMx(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveMx.bind(this._nitroResolver), hostname, callback, undefined, 'queryMx'); }
-    resolveNaptr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveNaptr.bind(this._nitroResolver), hostname, callback, undefined, 'queryNaptr'); }
-    resolveNs(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveNs.bind(this._nitroResolver), hostname, callback, undefined, 'queryNs'); }
-    resolvePtr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolvePtr.bind(this._nitroResolver), hostname, callback, undefined, 'queryPtr'); }
-    resolveSoa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveSoa.bind(this._nitroResolver), hostname, callback, undefined, 'querySoa'); }
-    resolveSrv(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveSrv.bind(this._nitroResolver), hostname, callback, undefined, 'querySrv'); }
-    resolveCaa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveCaa.bind(this._nitroResolver), hostname, callback, undefined, 'queryCaa'); }
-    resolveTxt(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveTxt.bind(this._nitroResolver), hostname, callback, undefined, 'queryTxt'); }
-    resolveTlsa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._nitroResolver.resolveTlsa.bind(this._nitroResolver), hostname, callback, undefined, 'queryTlsa'); }
+    resolveAny(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveAny.bind(this._handle), hostname, callback, undefined, 'queryAny'); }
+    resolveCname(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveCname.bind(this._handle), hostname, callback, undefined, 'queryCname'); }
+    resolveMx(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveMx.bind(this._handle), hostname, callback, undefined, 'queryMx'); }
+    resolveNaptr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveNaptr.bind(this._handle), hostname, callback, undefined, 'queryNaptr'); }
+    resolveNs(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveNs.bind(this._handle), hostname, callback, undefined, 'queryNs'); }
+    resolvePtr(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolvePtr.bind(this._handle), hostname, callback, undefined, 'queryPtr'); }
+    resolveSoa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveSoa.bind(this._handle), hostname, callback, undefined, 'querySoa'); }
+    resolveSrv(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveSrv.bind(this._handle), hostname, callback, undefined, 'querySrv'); }
+    resolveCaa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveCaa.bind(this._handle), hostname, callback, undefined, 'queryCaa'); }
+    resolveTxt(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveTxt.bind(this._handle), hostname, callback, undefined, 'queryTxt'); }
+    resolveTlsa(hostname: string, callback: ResolveCallback): any { return resolveHelper(this._handle.resolveTlsa.bind(this._handle), hostname, callback, undefined, 'queryTlsa'); }
 
     reverse(ip: string, callback: ResolveCallback): any {
         if (_isIP(ip) === 0) {
@@ -444,7 +455,7 @@ export class Resolver {
             err.hostname = ip;
             throw err;
         }
-        return resolveHelper(this._nitroResolver.reverse.bind(this._nitroResolver), ip, callback, undefined, 'getHostByAddr');
+        return resolveHelper(this._handle.reverse.bind(this._handle), ip, callback, undefined, 'getHostByAddr');
     }
 }
 
@@ -708,20 +719,24 @@ async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string,
 }
 
 
+const _promiseResolverMap = new WeakMap<object, Resolver>();
+
 export class ResolverPromises {
-    private _r: Resolver;
+    private _handle: any;
     constructor() {
         const resolverOrOptions: any = arguments[0];
-        this._r = resolverOrOptions && typeof resolverOrOptions._nitroResolver === 'object'
+        const r = resolverOrOptions && typeof resolverOrOptions._handle === 'object'
             ? resolverOrOptions
             : new (Resolver as any)(resolverOrOptions);
+        _promiseResolverMap.set(this, r);
+        this._handle = (r as any)._handle;
     }
 
-    getServers() { return this._r.getServers(); }
-    setServers(s: string[]) { this._r.setServers(s); }
-    setLocalAddress(ipv4?: string, ipv6?: string) { this._r.setLocalAddress(ipv4, ipv6); }
-    cancel() { this._r.cancel(); }
-    clearCache() { this._r.clearCache(); }
+    getServers() { return _promiseResolverMap.get(this)!.getServers(); }
+    setServers(s: string[]) { _promiseResolverMap.get(this)!.setServers(s); }
+    setLocalAddress(ipv4?: string, ipv6?: string) { _promiseResolverMap.get(this)!.setLocalAddress(ipv4, ipv6); }
+    cancel() { _promiseResolverMap.get(this)!.cancel(); }
+    clearCache() { _promiseResolverMap.get(this)!.clearCache(); }
 
     resolve(hostname: string, rrtype: string = 'A') {
         if (rrtype !== undefined && (typeof rrtype !== 'string' || !RRTYPE_SYSCALL[rrtype])) {
@@ -729,22 +744,23 @@ export class ResolverPromises {
             err.code = 'ERR_INVALID_ARG_VALUE';
             throw err;
         }
-        return new Promise((res, rej) => this._r.resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d)));
+        const r = _promiseResolverMap.get(this)!;
+        return new Promise((res, rej) => r.resolve(hostname, rrtype, (e: any, d: any) => e ? rej(e) : res(d)));
     }
-    resolve4(hostname: string, options?: any) { return handlePromiseIp((h) => (this._r as any)._nitroResolver.resolveipv4(h), hostname, options, 'queryA'); }
-    resolve6(hostname: string, options?: any) { return handlePromiseIp((h) => (this._r as any)._nitroResolver.resolveipv6(h), hostname, options, 'queryAaaa'); }
+    resolve4(hostname: string, options?: any) { return handlePromiseIp((h) => (_promiseResolverMap.get(this) as any)._handle.resolveipv4(h), hostname, options, 'queryA'); }
+    resolve6(hostname: string, options?: any) { return handlePromiseIp((h) => (_promiseResolverMap.get(this) as any)._handle.resolveipv6(h), hostname, options, 'queryAaaa'); }
 
-    resolveAny(hostname: string) { return new Promise((res, rej) => this._r.resolveAny(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveCname(hostname: string) { return new Promise((res, rej) => this._r.resolveCname(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveMx(hostname: string) { return new Promise((res, rej) => this._r.resolveMx(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveNaptr(hostname: string) { return new Promise((res, rej) => this._r.resolveNaptr(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveNs(hostname: string) { return new Promise((res, rej) => this._r.resolveNs(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolvePtr(hostname: string) { return new Promise((res, rej) => this._r.resolvePtr(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveSoa(hostname: string) { return new Promise((res, rej) => this._r.resolveSoa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveSrv(hostname: string) { return new Promise((res, rej) => this._r.resolveSrv(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveCaa(hostname: string) { return new Promise((res, rej) => this._r.resolveCaa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveTxt(hostname: string) { return new Promise((res, rej) => this._r.resolveTxt(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
-    resolveTlsa(hostname: string) { return new Promise((res, rej) => this._r.resolveTlsa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveAny(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveAny(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveCname(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveCname(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveMx(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveMx(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveNaptr(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveNaptr(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveNs(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveNs(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolvePtr(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolvePtr(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveSoa(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveSoa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveSrv(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveSrv(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveCaa(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveCaa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveTxt(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveTxt(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
+    resolveTlsa(hostname: string) { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveTlsa(hostname, (e: any, d: any) => e ? rej(e) : res(d))); }
     reverse(ip: string) {
         if (_isIP(ip) === 0) {
             const err: any = new Error(`getHostByAddr EINVAL ${ip}`);
@@ -753,7 +769,8 @@ export class ResolverPromises {
             err.hostname = ip;
             return Promise.reject(err);
         }
-        return new Promise((res, rej) => this._r.reverse(ip, (e: any, d: any) => e ? rej(e) : res(d)));
+        const r = _promiseResolverMap.get(this)!;
+        return new Promise((res, rej) => r.reverse(ip, (e: any, d: any) => e ? rej(e) : res(d)));
     }
 }
 
