@@ -184,8 +184,10 @@ function _validateServers(servers: unknown): string[] {
     }
     return out;
 }
+class GetAddrInfoReqWrap {}
+
 // --------------------------------------------------------------------------
-export function lookup(hostname: string, options?: number | LookupOptions | LookupCallback, callback?: LookupCallback): void {
+export function lookup(hostname: string, options?: number | LookupOptions | LookupCallback, callback?: LookupCallback): any {
     let cb: any;
     let opts: LookupOptions = {};
 
@@ -213,20 +215,20 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
     // Match Node.js lib/dns.js: IP literals bypass DNS resolution and return immediately
     const ipFamily = _isIP(hostname);
     if (ipFamily !== 0) {
-        if (!cb) return;
+        if (!cb) return new GetAddrInfoReqWrap();
         if (opts.all) {
             cb(null, [{ address: hostname, family: ipFamily }]);
         } else {
             cb(null, hostname, ipFamily);
         }
-        return;
+        return new GetAddrInfoReqWrap();
     }
 
     try {
         const resJson = NitroDnsModule.lookup(hostname, family);
         let ips: string[] = JSON.parse(resJson);
 
-        if (!cb) return;
+        if (!cb) return new GetAddrInfoReqWrap();
 
         if (ips.length === 0) {
             cb(createError('ENOTFOUND', 'not found', hostname), "", 4);
@@ -272,6 +274,7 @@ export function lookup(hostname: string, options?: number | LookupOptions | Look
     } catch (e: any) {
         if (cb) cb(createError('EAI_AGAIN', e.message || 'lookup failed', hostname), "", 4);
     }
+    return new GetAddrInfoReqWrap();
 }
 
 // --------------------------------------------------------------------------
@@ -346,7 +349,7 @@ export class Resolver {
         if (typeof options === 'object' && options !== null) {
             const config: any = {};
             if (Array.isArray(options.servers) && options.servers.length > 0) config.servers = options.servers;
-            if (typeof options.timeout === 'number' && Number.isFinite(options.timeout)) config.timeout = options.timeout;
+            if (typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0) config.timeout = options.timeout;
             if (typeof options.tries === 'number' && Number.isFinite(options.tries)) config.attempts = options.tries;
             if (typeof options.maxTimeout === 'number' && Number.isFinite(options.maxTimeout)) config.maxTimeout = options.maxTimeout;
             if (typeof options.cacheSize === 'number' && Number.isFinite(options.cacheSize)) config.cacheSize = options.cacheSize;
@@ -363,7 +366,7 @@ export class Resolver {
     }
 
     getServers(): string[] {
-        if (this._customServers !== null) return [...this._customServers];
+        if (Array.isArray(this._customServers)) return [...this._customServers];
         return _formatServerList(JSON.parse(this._nitroResolver.getServers()));
     }
 
@@ -760,7 +763,20 @@ export const promises = {
     setDefaultResultOrder,
     getServers,
     setServers,
-    lookup: async (hostname: string, options?: any) => {
+    lookup: (hostname: string, options?: any) => {
+        if (typeof options === 'number') {
+            if (options !== 0 && options !== 4 && options !== 6) {
+                const err: any = new TypeError(`The argument 'family' must be one of: 0, 4, 6. Received ${_inspect(options)}`);
+                err.code = 'ERR_INVALID_ARG_VALUE';
+                throw err;
+            }
+        } else if (typeof options === 'object' && options !== null && options.family !== undefined) {
+            if (options.family !== 0 && options.family !== 4 && options.family !== 6) {
+                const err: any = new TypeError(`The property 'options.family' must be one of: 0, 4, 6. Received ${_inspect(options.family)}`);
+                err.code = 'ERR_INVALID_ARG_VALUE';
+                throw err;
+            }
+        }
         return new Promise((res, rej) => lookup(hostname, options, (err, address, family) => {
             if (err) return rej(err);
             if (options && typeof options === 'object' && options.all) {
