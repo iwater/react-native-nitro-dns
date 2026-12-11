@@ -369,6 +369,20 @@ function _formatServerList(servers: string[]): string[] {
     });
 }
 
+const NITRO_DNS_SCHEME_RE = /^(?:https?|tls|quic|tcp|udp):\/\/\S+$/i;
+
+function _isNitroDnsServerSpec(s: string): boolean {
+    if (s === 'system') return true;
+    // 支持 Rust 侧 `/domain/<server>` 分流语法，如 `/corp/https://10.0.0.1/dns-query`
+    let target = s;
+    if (target.startsWith('/')) {
+        const secondSlash = target.indexOf('/', 1);
+        if (secondSlash <= 1) return false;
+        target = target.slice(secondSlash + 1);
+    }
+    return NITRO_DNS_SCHEME_RE.test(target) || target === 'system';
+}
+
 function _validateServers(servers: InspectableValue): string[] {
     if (!Array.isArray(servers)) {
         throw makeDnsError(
@@ -385,6 +399,10 @@ function _validateServers(servers: InspectableValue): string[] {
                 'ERR_INVALID_ARG_TYPE',
                 TypeError
             );
+        }
+        if (_isNitroDnsServerSpec(s)) {
+            out.push(s);
+            continue;
         }
         if (s.startsWith('[')) {
             const m = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
