@@ -741,10 +741,10 @@ export function setServers(servers: string[]): void {
 function normalizeDnsError(err: DnsErrnoException, syscall: string = 'queryA', hostname: string = ''): DnsErrnoException {
     if (!err.code && typeof err.message === 'string') {
         const msg = err.message;
-        if (/no record found/i.test(msg)) {
-            err.code = syscall === 'getHostByAddr' ? 'ENOTFOUND' : 'ENODATA';
-        } else if (/NXDOMAIN|not found|Non-Existent/i.test(msg)) {
+        if (/NXDOMAIN|not found|Non-Existent/i.test(msg)) {
             err.code = 'ENOTFOUND';
+        } else if (/no record found/i.test(msg)) {
+            err.code = syscall === 'getHostByAddr' ? 'ENOTFOUND' : 'ENODATA';
         } else if (/timed?\s*out/i.test(msg)) {
             err.code = 'ETIMEOUT';
         } else if (/cancel/i.test(msg)) {
@@ -773,6 +773,118 @@ function trackRequest(): () => void {
 // Resolve Helpers
 // --------------------------------------------------------------------------
 
+function stripTrailingDot(s: string): string {
+    if (s === '.') return '';
+    return s.endsWith('.') ? s.slice(0, -1) : s;
+}
+
+function normalizeAnyItem(item: any): any {
+    if (!item || typeof item !== 'object') return item;
+    const t = item.type;
+    if (t === 'A' || t === 'AAAA') {
+        return { type: t, address: item.address, ttl: item.ttl };
+    }
+    if (t === 'TXT') {
+        return { type: 'TXT', entries: item.entries };
+    }
+    if (t === 'MX') {
+        return { type: 'MX', exchange: stripTrailingDot(String(item.exchange ?? '')), priority: item.priority };
+    }
+    if (t === 'NS' || t === 'CNAME' || t === 'PTR') {
+        return { type: t, value: stripTrailingDot(String(item.value ?? '')) };
+    }
+    if (t === 'SRV') {
+        return { type: 'SRV', name: stripTrailingDot(String(item.name ?? '')), port: item.port, priority: item.priority, weight: item.weight };
+    }
+    if (t === 'SOA') {
+        return {
+            type: 'SOA',
+            nsname: stripTrailingDot(String(item.nsname ?? '')),
+            hostmaster: stripTrailingDot(String(item.hostmaster ?? '')),
+            serial: item.serial,
+            refresh: item.refresh,
+            retry: item.retry,
+            expire: item.expire,
+            minttl: item.minttl,
+        };
+    }
+    if (t === 'CAA') {
+        const out: any = { type: 'CAA', critical: item.critical };
+        if (item.issue_option) out[item.issue_option] = item.value;
+        return out;
+    }
+    if (t === 'NAPTR') {
+        return {
+            type: 'NAPTR',
+            flags: item.flags,
+            service: item.service ?? item.services ?? '',
+            regexp: item.regexp,
+            replacement: stripTrailingDot(String(item.replacement ?? '')),
+            order: item.order,
+            preference: item.preference,
+        };
+    }
+    return item;
+}
+
+function normalizeDnsData(syscall: string, data: any): any {
+    if (data === null || data === undefined) return data;
+    if (syscall === 'queryCname' || syscall === 'queryNs' || syscall === 'queryPtr') {
+        return Array.isArray(data) ? data.map((s: any) => typeof s === 'string' ? stripTrailingDot(s) : s) : data;
+    }
+    if (syscall === 'queryMx' && Array.isArray(data)) {
+        return data.map((item: any) => ({
+            exchange: stripTrailingDot(String(item.exchange ?? '')),
+            priority: item.priority,
+        }));
+    }
+    if (syscall === 'querySrv' && Array.isArray(data)) {
+        return data.map((item: any) => ({
+            name: stripTrailingDot(String(item.name ?? '')),
+            port: item.port,
+            priority: item.priority,
+            weight: item.weight,
+        }));
+    }
+    if (syscall === 'querySoa' && typeof data === 'object') {
+        return {
+            nsname: stripTrailingDot(String(data.nsname ?? '')),
+            hostmaster: stripTrailingDot(String(data.hostmaster ?? '')),
+            serial: data.serial,
+            refresh: data.refresh,
+            retry: data.retry,
+            expire: data.expire,
+            minttl: data.minttl,
+        };
+    }
+    if (syscall === 'queryCaa' && Array.isArray(data)) {
+        return data.map((item: any) => {
+            const out: any = { critical: item.critical };
+            if (item.issue_option) out[item.issue_option] = item.value;
+            else {
+                for (const k of Object.keys(item)) {
+                    if (k !== 'ttl') out[k] = item[k];
+                }
+            }
+            return out;
+        });
+    }
+    if (syscall === 'queryNaptr' && Array.isArray(data)) {
+        return data.map((item: any) => ({
+            flags: item.flags,
+            service: item.service ?? item.services ?? '',
+            regexp: item.regexp,
+            replacement: stripTrailingDot(String(item.replacement ?? '')),
+            order: item.order,
+            preference: item.preference,
+        }));
+    }
+    if (syscall === 'queryAny' && Array.isArray(data)) {
+        return data.map(normalizeAnyItem);
+    }
+    return data;
+}
+
 function resolveHelper<T>(
     promiseCall: (host: string) => Promise<string>,
     hostname: string,
@@ -784,7 +896,7 @@ function resolveHelper<T>(
     const done = trackRequest();
     p.then(json => {
         try {
-            const data: T = JSON.parse(json);
+            const data: T = normalizeDnsData(syscall, JSON.parse(json));
             callback(null, data);
         } finally { done(); }
     }).catch((caught: Error) => {
@@ -894,7 +1006,7 @@ function resolveDispatch(
                 if ((type === 'A' || type === 'AAAA') && Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null && 'address' in parsed[0]) {
                     res = (parsed as RawIpRecord[]).map(item => item.address);
                 } else {
-                    res = parsed as ResolveResultValue;
+                    res = normalizeDnsData(syscall, parsed) as ResolveResultValue;
                 }
                 fn(null, res as never);
             } finally { done(); }

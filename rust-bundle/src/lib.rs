@@ -1027,7 +1027,15 @@ where
                     }
                 }
             }
-            create_error_result(e.to_string())
+            let err_msg = match e.kind() {
+                hickory_resolver::error::ResolveErrorKind::NoRecordsFound { response_code, .. }
+                    if *response_code == hickory_resolver::proto::op::ResponseCode::NXDomain =>
+                {
+                    format!("NXDOMAIN: {}", e)
+                }
+                _ => e.to_string(),
+            };
+            create_error_result(err_msg)
         }
     }
 }
