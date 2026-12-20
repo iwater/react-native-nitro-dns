@@ -45,6 +45,7 @@ const mockNitroDns = {
   resolve6: async () => { throw new Error(rejectWithMessage); },
   resolveAny: async () => { throw new Error(rejectWithMessage); },
   getServers: () => JSON.stringify(['8.8.8.8']),
+  setServers: () => {},
   lookup: (host) => {
     if (host === '127.0.0.1' || host === '::1') {
       throw new Error(`Native lookup must not be called for IP literal: ${host}`);
@@ -141,4 +142,26 @@ test('dns.lookup and dns.promises.lookup short-circuit IPv4/IPv6 literals includ
 
   const pAll = await dns.promises.lookup('127.0.0.1', { all: true });
   assert.deepEqual(pAll, [{ address: '127.0.0.1', family: 4 }]);
+});
+
+test('setServers accepts split-DNS specs with bare IP targets', () => {
+  const servers = [
+    '/google.com/8.8.8.8',
+    '/corp/10.0.0.1:5353',
+    '/ipv6/[2001:4860:4860::8888]',
+    '/ipv6-port/[2001:4860:4860::8888]:53',
+    '/corp/https://10.0.0.1/custom-dns-query',
+    '/local/system',
+  ];
+  assert.doesNotThrow(() => dns.setServers(servers));
+  assert.deepEqual(dns.promises.getServers(), servers);
+
+  assert.throws(
+    () => dns.setServers(['/corp/not-an-ip']),
+    (err) => err instanceof Error && err.code === 'ERR_INVALID_IP_ADDRESS'
+  );
+  assert.throws(
+    () => dns.setServers(['//8.8.8.8']),
+    (err) => err instanceof Error && err.code === 'ERR_INVALID_IP_ADDRESS'
+  );
 });

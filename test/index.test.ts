@@ -24,4 +24,20 @@ describe('NitroDns JS API', () => {
         setServers(servers);
         expect(mockNitroDns.setServers).toHaveBeenCalledWith(JSON.stringify(servers));
     });
+
+    it('should accept split-DNS specs with bare IP and DoH custom paths', () => {
+        const servers = [
+            '/google.com/8.8.8.8',
+            '/corp/10.0.0.1:5353',
+            '/ipv6/[2001:4860:4860::8888]',
+            '/corp/https://10.0.0.1/custom-dns-query',
+            '/local/system',
+        ];
+        setServers(servers);
+        expect(mockNitroDns.setServers).toHaveBeenCalledWith(JSON.stringify(servers));
+    });
+
+    it('should reject invalid split-DNS targets', () => {
+        expect(() => setServers(['/corp/not-an-ip'])).toThrow('Invalid IP address: /corp/not-an-ip');
+    });
 });

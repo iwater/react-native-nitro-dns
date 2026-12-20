@@ -371,16 +371,28 @@ function _formatServerList(servers: string[]): string[] {
 
 const NITRO_DNS_SCHEME_RE = /^(?:https?|tls|quic|tcp|udp):\/\/\S+$/i;
 
+function _splitNitroDnsDomainPrefix(s: string): { domain: string | undefined; target: string } {
+    if (!s.startsWith('/')) {
+        return { domain: undefined, target: s };
+    }
+    const secondSlash = s.indexOf('/', 1);
+    if (secondSlash <= 1) {
+        return { domain: undefined, target: s };
+    }
+    return {
+        domain: s.slice(1, secondSlash),
+        target: s.slice(secondSlash + 1),
+    };
+}
+
 function _isNitroDnsServerSpec(s: string): boolean {
     if (s === 'system') return true;
-    // 支持 Rust 侧 `/domain/<server>` 分流语法，如 `/corp/https://10.0.0.1/dns-query`
-    let target = s;
-    if (target.startsWith('/')) {
-        const secondSlash = target.indexOf('/', 1);
-        if (secondSlash <= 1) return false;
-        target = target.slice(secondSlash + 1);
+    const { domain, target } = _splitNitroDnsDomainPrefix(s);
+    if (domain === undefined) {
+        return s === 'system' || NITRO_DNS_SCHEME_RE.test(target);
     }
-    return NITRO_DNS_SCHEME_RE.test(target) || target === 'system';
+    if (domain.length === 0 || target.length === 0) return false;
+    return target === 'system' || NITRO_DNS_SCHEME_RE.test(target);
 }
 
 function _validateServers(servers: InspectableValue): string[] {
@@ -404,20 +416,21 @@ function _validateServers(servers: InspectableValue): string[] {
             out.push(s);
             continue;
         }
-        if (s.startsWith('[')) {
-            const m = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+        const { target } = _splitNitroDnsDomainPrefix(s);
+        if (target.startsWith('[')) {
+            const m = target.match(/^\[([^\]]+)\](?::(\d+))?$/);
             if (!m || _isIP(m[1]) !== 6 || (m[2] !== undefined && (Number(m[2]) <= 0 || Number(m[2]) > 65535))) {
                 throw makeDnsError(`Invalid IP address: ${s}`, 'ERR_INVALID_IP_ADDRESS', TypeError);
             }
-        } else if (s.includes(':') && _isIP(s) === 0) {
-            const idx = s.lastIndexOf(':');
-            const host = s.slice(0, idx);
-            const portStr = s.slice(idx + 1);
+        } else if (target.includes(':') && _isIP(target) === 0) {
+            const idx = target.lastIndexOf(':');
+            const host = target.slice(0, idx);
+            const portStr = target.slice(idx + 1);
             const portNum = Number(portStr);
             if (_isIP(host) !== 4 || !/^\d+$/.test(portStr) || portNum <= 0 || portNum > 65535) {
                 throw makeDnsError(`Invalid IP address: ${s}`, 'ERR_INVALID_IP_ADDRESS', TypeError);
             }
-        } else if (_isIP(s) === 0) {
+        } else if (_isIP(target) === 0) {
             throw makeDnsError(`Invalid IP address: ${s}`, 'ERR_INVALID_IP_ADDRESS', TypeError);
         }
         out.push(s);
