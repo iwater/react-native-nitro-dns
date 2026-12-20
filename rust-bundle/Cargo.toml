@@ -10,7 +10,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 libc = "0.2"
 dns-lookup = "2.0"
-hickory-resolver = { version = "0.24", features = ["system-config", "dns-over-https-rustls", "dns-over-rustls", "dns-over-quic", "webpki-roots"] }
+hickory-resolver = { version = "0.25", features = ["system-config", "https-ring", "tls-ring", "quic-ring", "webpki-roots"] }
 thiserror = "1.0"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }

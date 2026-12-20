@@ -6,9 +6,11 @@ use std::collections::{HashMap, BTreeMap};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Instant, Duration};
 use tokio::runtime::Runtime;
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::TokioResolver;
+use hickory_resolver::name_server::TokioConnectionProvider;
 use hickory_resolver::proto::rr::RecordType;
-use hickory_resolver::config::{ResolverConfig, ResolverOpts, Protocol};
+use hickory_resolver::proto::xfer::Protocol;
+use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use std::net::SocketAddr;
 use lazy_static::lazy_static;
 use serde::Serialize;
@@ -16,6 +18,13 @@ use std::sync::Once;
 use tracing_subscriber::FmtSubscriber;
 
 static INIT_LOGGER: Once = Once::new();
+
+fn create_resolver(config: ResolverConfig, options: ResolverOpts) -> TokioResolver {
+    let mut builder =
+        TokioResolver::builder_with_config(config, TokioConnectionProvider::default());
+    *builder.options_mut() = options;
+    builder.build()
+}
 
 #[no_mangle]
 pub extern "C" fn dns_set_verbose(enabled: bool) {
@@ -37,13 +46,13 @@ pub extern "C" fn dns_set_verbose(enabled: bool) {
 // Global Runtime and storage for resolvers
 lazy_static! {
     static ref RUNTIME: Runtime = Runtime::new().expect("Failed to create Tokio runtime");
-    static ref RESOLVER_STORE: RwLock<HashMap<i32, (Arc<TokioAsyncResolver>, ResolverConfig)>> = RwLock::new(HashMap::new());
+    static ref RESOLVER_STORE: RwLock<HashMap<i32, (Arc<TokioResolver>, ResolverConfig)>> = RwLock::new(HashMap::new());
     static ref NEXT_ID: AtomicI32 = AtomicI32::new(1);
     static ref GLOBAL_CONFIG: RwLock<Option<ResolverConfig>> = RwLock::new(None);
     // Domain routing table: maps domain suffix (e.g., "google.com") to a specific Resolver
-    static ref ROUTING_TABLE: RwLock<BTreeMap<String, Arc<TokioAsyncResolver>>> = RwLock::new(BTreeMap::new());
+    static ref ROUTING_TABLE: RwLock<BTreeMap<String, Arc<TokioResolver>>> = RwLock::new(BTreeMap::new());
     // Cached default resolver (system DNS) to avoid creating new instance each time
-    static ref DEFAULT_RESOLVER: RwLock<Option<Arc<TokioAsyncResolver>>> = RwLock::new(None);
+    static ref DEFAULT_RESOLVER: RwLock<Option<Arc<TokioResolver>>> = RwLock::new(None);
     
     // Secondary cache for Stale-While-Revalidate and Stale-If-Error
     // Key: "id:hostname:rrtype", Value: (JSON, Expiry, StaleExpiry)
@@ -63,10 +72,10 @@ static GLOBAL_OPTS_CACHE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomi
 static GLOBAL_CACHE_POLICY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0); // FollowDnsTtl
 static GLOBAL_STALE_TTL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3600); // 1 hour stale grace period
 
-fn find_routing_resolver(hostname: &str) -> Option<Arc<TokioAsyncResolver>> {
+fn find_routing_resolver(hostname: &str) -> Option<Arc<TokioResolver>> {
     let hostname = hostname.trim_end_matches('.');
     let guard = ROUTING_TABLE.read().unwrap();
-    let mut best_match: Option<(String, Arc<TokioAsyncResolver>)> = None;
+    let mut best_match: Option<(String, Arc<TokioResolver>)> = None;
 
     for (domain, resolver) in guard.iter() {
         let domain_cmp = domain.trim_end_matches('.');
@@ -81,7 +90,7 @@ fn find_routing_resolver(hostname: &str) -> Option<Arc<TokioAsyncResolver>> {
 }
 
 /// Get or create the cached default resolver (system DNS)
-fn get_or_create_default_resolver() -> Arc<TokioAsyncResolver> {
+fn get_or_create_default_resolver() -> Arc<TokioResolver> {
     // First, try to read cached resolver
     {
         let guard = DEFAULT_RESOLVER.read().unwrap();
@@ -104,13 +113,13 @@ fn get_or_create_default_resolver() -> Arc<TokioAsyncResolver> {
             (ResolverConfig::default(), ResolverOpts::default())
         };
         opts.cache_size = GLOBAL_OPTS_CACHE_SIZE.load(Ordering::SeqCst);
-        TokioAsyncResolver::tokio(cfg, opts)
+        create_resolver(cfg, opts)
     }));
     *guard = Some(resolver.clone());
     resolver
 }
 
-fn get_resolver_by_id(id: i32, hostname: Option<&str>) -> Result<Arc<TokioAsyncResolver>, String> {
+fn get_resolver_by_id(id: i32, hostname: Option<&str>) -> Result<Arc<TokioResolver>, String> {
     if id == -1 {
         // Global resolver routing
         if let Some(host) = hostname {
@@ -125,7 +134,7 @@ fn get_resolver_by_id(id: i32, hostname: Option<&str>) -> Result<Arc<TokioAsyncR
         if let Some(cfg) = &*guard {
             // Custom global config - create resolver with it
             return Ok(Arc::new(RUNTIME.block_on(async { 
-                TokioAsyncResolver::tokio(cfg.clone(), ResolverOpts::default()) 
+                create_resolver(cfg.clone(), ResolverOpts::default())
             })));
         }
         drop(guard);
@@ -167,6 +176,7 @@ struct ParsedServer {
     addr: SocketAddr,
     protocol: Protocol,
     tls_dns_name: Option<String>,
+    http_endpoint: Option<String>,
     domain: Option<String>, // Optional domain for routing (dnsmasq style)
     is_system: bool,        // Flag for system DNS
 }
@@ -218,13 +228,21 @@ fn parse_server_str(s: &str) -> std::result::Result<ParsedServer, String> {
             addr: "127.0.0.1:0".parse().unwrap(),
             protocol: Protocol::Udp,
             tls_dns_name: None,
+            http_endpoint: None,
             domain,
             is_system: true,
         });
     }
 
-    // 2. Parse Address or Hostname - Strip path and fragment
-    let rest = rest.split('/').next().unwrap_or(rest).split('#').next().unwrap_or(rest);
+    // 2. Split path from authority. DoH endpoints can use a custom HTTP path
+    //    (e.g. https://dns.example.com/custom-dns-query), which hickory passes
+    //    to NameServerConfig::http_endpoint.
+    let (rest, http_path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], Some(rest[pos..].to_string())),
+        None => (rest, None),
+    };
+    let http_endpoint = if protocol == Protocol::Https { http_path } else { None };
+    let rest = rest.split('#').next().unwrap_or(rest);
 
     if let Ok(addr) = rest.parse::<SocketAddr>() {
         return Ok(ParsedServer {
@@ -235,6 +253,7 @@ fn parse_server_str(s: &str) -> std::result::Result<ParsedServer, String> {
             } else {
                 None
             },
+            http_endpoint,
             domain,
             is_system: false,
         });
@@ -257,6 +276,7 @@ fn parse_server_str(s: &str) -> std::result::Result<ParsedServer, String> {
             } else {
                 None
             },
+            http_endpoint,
             domain,
             is_system: false,
         });
@@ -297,6 +317,7 @@ fn parse_server_str(s: &str) -> std::result::Result<ParsedServer, String> {
                     } else {
                         None
                     },
+                    http_endpoint,
                     domain,
                     is_system: false,
                 });
@@ -310,7 +331,7 @@ fn parse_server_str(s: &str) -> std::result::Result<ParsedServer, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_resolver::config::Protocol;
+    use hickory_resolver::proto::xfer::Protocol;
     use std::sync::Mutex;
 
     lazy_static! {
@@ -392,20 +413,39 @@ mod tests {
         let res = parse_server_str("https://8.8.8.8/dns-query").unwrap();
         assert_eq!(res.protocol, Protocol::Https);
         assert_eq!(res.addr.to_string(), "8.8.8.8:443");
+        assert_eq!(res.http_endpoint.as_deref(), Some("/dns-query"));
+
+        let res = parse_server_str("https://8.8.8.8/custom-dns-query").unwrap();
+        assert_eq!(res.protocol, Protocol::Https);
+        assert_eq!(res.http_endpoint.as_deref(), Some("/custom-dns-query"));
+
+        let res = parse_server_str("https://8.8.8.8/resolve?name=example.com").unwrap();
+        assert_eq!(res.http_endpoint.as_deref(), Some("/resolve?name=example.com"));
 
         let res = parse_server_str("http://1.1.1.1/resolve").unwrap();
         assert_eq!(res.protocol, Protocol::Https);
         assert_eq!(res.addr.to_string(), "1.1.1.1:80");
+        assert_eq!(res.http_endpoint.as_deref(), Some("/resolve"));
 
         let res = parse_server_str("https://dns.google/dns-query").unwrap();
         assert_eq!(res.protocol, Protocol::Https);
         assert_eq!(res.tls_dns_name, Some("dns.google".to_string()));
+        assert_eq!(res.http_endpoint.as_deref(), Some("/dns-query"));
 
         // Test Bootstrap IP (SNI Override)
         let res = parse_server_str("https://8.8.8.8/dns-query#dns.google").unwrap();
         assert_eq!(res.protocol, Protocol::Https);
         assert_eq!(res.addr.to_string(), "8.8.8.8:443");
         assert_eq!(res.tls_dns_name, Some("dns.google".to_string()));
+        assert_eq!(res.http_endpoint.as_deref(), Some("/dns-query"));
+
+        let res = parse_server_str("https://8.8.8.8/custom-dns-query#dns.google").unwrap();
+        assert_eq!(res.http_endpoint.as_deref(), Some("/custom-dns-query"));
+
+        // Non-DoH protocols must not keep an HTTP endpoint path
+        let res = parse_server_str("tls://8.8.8.8/some-path").unwrap();
+        assert_eq!(res.protocol, Protocol::Tls);
+        assert_eq!(res.http_endpoint, None);
 
         let res = parse_server_str("tls://1.1.1.1#cloudflare-dns.com").unwrap();
         assert_eq!(res.protocol, Protocol::Tls);
@@ -423,6 +463,11 @@ mod tests {
         assert_eq!(res.domain, Some("corp".to_string()));
         assert_eq!(res.addr, "10.0.0.1:443".parse().unwrap());
         assert_eq!(res.protocol, Protocol::Https);
+        assert_eq!(res.http_endpoint.as_deref(), Some("/dns-query"));
+
+        let res = parse_server_str("/corp/https://10.0.0.1/custom-dns-query").unwrap();
+        assert_eq!(res.domain, Some("corp".to_string()));
+        assert_eq!(res.http_endpoint.as_deref(), Some("/custom-dns-query"));
     }
 
     #[test]
@@ -433,11 +478,11 @@ mod tests {
             let mut guard = ROUTING_TABLE.write().unwrap();
             guard.clear();
             let cfg = ResolverConfig::new();
-            let r = RUNTIME.block_on(async { TokioAsyncResolver::tokio(cfg, ResolverOpts::default()) });
+            let r = RUNTIME.block_on(async { create_resolver(cfg, ResolverOpts::default()) });
             guard.insert("google.com".to_string(), Arc::new(r));
             
             let cfg2 = ResolverConfig::new();
-            let r2 = RUNTIME.block_on(async { TokioAsyncResolver::tokio(cfg2, ResolverOpts::default()) });
+            let r2 = RUNTIME.block_on(async { create_resolver(cfg2, ResolverOpts::default()) });
             guard.insert("api.google.com".to_string(), Arc::new(r2));
         }
 
@@ -523,8 +568,8 @@ mod tests {
         
         // Should return cached data and NOT call the resolver
         let result = resolve_helper::<_, IpRecord>(-1, Some("test.com"), "A", |_| async {
-            use hickory_resolver::error::ResolveErrorKind;
-            Err(hickory_resolver::error::ResolveError::from(ResolveErrorKind::Msg("Should not be called".into())))
+            use hickory_resolver::ResolveErrorKind;
+            Err(hickory_resolver::ResolveError::from(ResolveErrorKind::Msg("Should not be called".into())))
         });
         
         let res_json = unsafe { CStr::from_ptr(result.data).to_string_lossy() };
@@ -538,8 +583,8 @@ mod tests {
         }
         
         let result = resolve_helper::<_, IpRecord>(-1, Some("test.com"), "A", |_| async {
-            use hickory_resolver::error::ResolveErrorKind;
-            Err(hickory_resolver::error::ResolveError::from(ResolveErrorKind::Msg("Should not be called".into())))
+            use hickory_resolver::ResolveErrorKind;
+            Err(hickory_resolver::ResolveError::from(ResolveErrorKind::Msg("Should not be called".into())))
         });
         
         let res_json = unsafe { CStr::from_ptr(result.data).to_string_lossy() };
@@ -556,8 +601,8 @@ mod tests {
 
         // resolve_helper should try to fetch, fail, and then return stale data
         let result = resolve_helper::<_, IpRecord>(-1, Some("test.com"), "A", |_| async {
-            use hickory_resolver::error::ResolveErrorKind;
-            Err(hickory_resolver::error::ResolveError::from(ResolveErrorKind::Msg("Network error".into())))
+            use hickory_resolver::ResolveErrorKind;
+            Err(hickory_resolver::ResolveError::from(ResolveErrorKind::Msg("Network error".into())))
         });
         
         let res_json = unsafe { CStr::from_ptr(result.data).to_string_lossy() };
@@ -567,8 +612,8 @@ mod tests {
         // 4. Test Bypass
         GLOBAL_CACHE_POLICY.store(CachePolicy::Bypass as i32, Ordering::SeqCst);
         let result = resolve_helper::<_, IpRecord>(-1, Some("test.com"), "A", |_| async {
-            use hickory_resolver::error::ResolveErrorKind;
-            Err(hickory_resolver::error::ResolveError::from(ResolveErrorKind::Msg("Should fail".into())))
+            use hickory_resolver::ResolveErrorKind;
+            Err(hickory_resolver::ResolveError::from(ResolveErrorKind::Msg("Should fail".into())))
         });
         
         let error = unsafe { CStr::from_ptr(result.error).to_string_lossy() };
@@ -612,8 +657,8 @@ pub extern "C" fn dns_set_servers(servers_json: *const c_char) -> DnsResult {
                     socket_addr: res.addr,
                     protocol: res.protocol,
                     tls_dns_name: res.tls_dns_name,
+                    http_endpoint: res.http_endpoint,
                     trust_negative_responses: false,
-                    tls_config: None,
                     bind_addr: None
                 };
 
@@ -636,7 +681,7 @@ pub extern "C" fn dns_set_servers(servers_json: *const c_char) -> DnsResult {
     // 1. Add custom domain resolvers
     for (domain, cfg) in domain_configs {
         let resolver = RUNTIME.block_on(async {
-            TokioAsyncResolver::tokio(cfg, ResolverOpts::default())
+            create_resolver(cfg, ResolverOpts::default())
         });
         routing_guard.insert(domain, Arc::new(resolver));
     }
@@ -645,9 +690,9 @@ pub extern "C" fn dns_set_servers(servers_json: *const c_char) -> DnsResult {
     for domain in system_domain_rules {
         let resolver = RUNTIME.block_on(async {
             if let Ok((cfg, opts)) = hickory_resolver::system_conf::read_system_conf() {
-                TokioAsyncResolver::tokio(cfg, opts)
+                create_resolver(cfg, opts)
             } else {
-                TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default())
+                create_resolver(ResolverConfig::default(), ResolverOpts::default())
             }
         });
         routing_guard.insert(domain, Arc::new(resolver));
@@ -680,9 +725,15 @@ pub extern "C" fn dns_get_servers() -> DnsResult {
             ns.socket_addr.to_string()
         };
 
+        let http_path = if ns.protocol == Protocol::Https {
+            ns.http_endpoint.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+
         match ns.protocol {
             Protocol::Tls => format!("tls://{}", base),
-            Protocol::Https => format!("https://{}", base),
+            Protocol::Https => format!("https://{}{}", base, http_path),
             Protocol::Quic => format!("quic://{}", base),
             Protocol::Tcp => format!("tcp://{}", base),
             Protocol::Udp => {
@@ -744,10 +795,15 @@ pub extern "C" fn dns_resolver_get_servers(id: i32) -> DnsResult {
                 Protocol::Quic => "quic",
                 _ => "unknown",
             };
-            if let Some(ref tls_name) = ns.tls_dns_name {
-                format!("{}://{}#{}", proto, ns.socket_addr, tls_name)
+            let http_path = if ns.protocol == Protocol::Https {
+                ns.http_endpoint.as_deref().unwrap_or("")
             } else {
-                format!("{}://{}", proto, ns.socket_addr)
+                ""
+            };
+            if let Some(ref tls_name) = ns.tls_dns_name {
+                format!("{}://{}{}#{}", proto, ns.socket_addr, http_path, tls_name)
+            } else {
+                format!("{}://{}{}", proto, ns.socket_addr, http_path)
             }
         }).collect();
         match serde_json::to_string(&servers) {
@@ -807,8 +863,8 @@ pub extern "C" fn dns_resolver_new(config_json: *const c_char) -> i32 {
                                 socket_addr: res.addr, 
                                 protocol: res.protocol, 
                                 tls_dns_name: res.tls_dns_name, 
+                                http_endpoint: res.http_endpoint,
                                 trust_negative_responses: false, 
-                                tls_config: None, 
                                 bind_addr
                             });
                         }
@@ -848,7 +904,7 @@ pub extern "C" fn dns_resolver_new(config_json: *const c_char) -> i32 {
     };
     
     let resolver = RUNTIME.block_on(async {
-        TokioAsyncResolver::tokio(cfg.clone(), opts)
+        create_resolver(cfg.clone(), opts)
     });
     
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
@@ -887,7 +943,7 @@ pub extern "C" fn dns_resolver_set_local_address(id: i32, v4_ptr: *const c_char,
         
         // Re-create resolver (hickory-resolver is immutable)
         let new_resolver = RUNTIME.block_on(async {
-            TokioAsyncResolver::tokio(new_config.clone(), ResolverOpts::default())
+            create_resolver(new_config.clone(), ResolverOpts::default())
         });
         
         store.insert(id, (Arc::new(new_resolver), new_config));
@@ -937,9 +993,9 @@ pub extern "C" fn dns_set_cache_policy(policy: i32, stale_ttl: u32) {
 // -------------------------------------------------------------------------
 // Resolution Functions
 // -------------------------------------------------------------------------
-fn resolve_helper<F, T>(id: i32, hostname: Option<&str>, rrtype: &str, f: impl FnOnce(Arc<TokioAsyncResolver>) -> F) -> DnsResult 
+fn resolve_helper<F, T>(id: i32, hostname: Option<&str>, rrtype: &str, f: impl FnOnce(Arc<TokioResolver>) -> F) -> DnsResult 
 where 
-    F: std::future::Future<Output = Result<T, hickory_resolver::error::ResolveError>>,
+    F: std::future::Future<Output = Result<T, hickory_resolver::ResolveError>>,
     T: Serialize 
 {
     let policy = GLOBAL_CACHE_POLICY.load(Ordering::SeqCst);
@@ -1027,13 +1083,10 @@ where
                     }
                 }
             }
-            let err_msg = match e.kind() {
-                hickory_resolver::error::ResolveErrorKind::NoRecordsFound { response_code, .. }
-                    if *response_code == hickory_resolver::proto::op::ResponseCode::NXDomain =>
-                {
-                    format!("NXDOMAIN: {}", e)
-                }
-                _ => e.to_string(),
+            let err_msg = if e.is_nx_domain() {
+                format!("NXDOMAIN: {}", e)
+            } else {
+                e.to_string()
             };
             create_error_result(err_msg)
         }
@@ -1065,7 +1118,7 @@ pub extern "C" fn dns_resolve_ipv4(id: i32, host: *const c_char) -> DnsResult {
         // Use lookup() instead of ipv4_lookup() to get access to Record (TTL)
         let res = r.lookup(host, RecordType::A).await?;
         let recs: Vec<IpRecord> = res.record_iter().filter_map(|rec| {
-             rec.data().and_then(|d| d.as_a()).map(|a| IpRecord {
+             rec.data().as_a().map(|a| IpRecord {
                  address: a.to_string(),
                  ttl: rec.ttl(),
                  family: 4
@@ -1082,7 +1135,7 @@ pub extern "C" fn dns_resolve_ipv6(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "AAAA", |r| async move {
         let res = r.lookup(host, RecordType::AAAA).await?;
         let recs: Vec<IpRecord> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_aaaa()).map(|aaaa| IpRecord {
+            rec.data().as_aaaa().map(|aaaa| IpRecord {
                 address: aaaa.to_string(),
                 ttl: rec.ttl(),
                 family: 6
@@ -1105,7 +1158,7 @@ pub extern "C" fn dns_resolve_mx(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "MX", |r| async move {
         let res = r.lookup(host, RecordType::MX).await?;
         let recs: Vec<MxRecord> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_mx()).map(|mx| MxRecord {
+            rec.data().as_mx().map(|mx| MxRecord {
                 exchange: mx.exchange().to_string(),
                 priority: mx.preference(),
                 ttl: rec.ttl()
@@ -1127,7 +1180,7 @@ pub extern "C" fn dns_resolve_txt(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "TXT", |r| async move {
         let res = r.lookup(host, RecordType::TXT).await?;
         let recs: Vec<TxtRecord> = res.record_iter().filter_map(|rec| {
-             rec.data().and_then(|d| d.as_txt()).map(|txt| TxtRecord {
+             rec.data().as_txt().map(|txt| TxtRecord {
                  entries: txt.txt_data().iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect(),
                  ttl: rec.ttl()
              })
@@ -1143,7 +1196,7 @@ pub extern "C" fn dns_resolve_cname(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "CNAME", |r| async move {
         let res = r.lookup(host, RecordType::CNAME).await?;
         let recs: Vec<String> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_cname()).map(|c| c.0.to_string())
+            rec.data().as_cname().map(|c| c.0.to_string())
         }).collect();
         Ok(recs)
     })
@@ -1155,7 +1208,7 @@ pub extern "C" fn dns_resolve_ns(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "NS", |r| async move {
         let res = r.lookup(host, RecordType::NS).await?;
         let recs: Vec<String> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_ns()).map(|c| c.0.to_string())
+            rec.data().as_ns().map(|c| c.0.to_string())
         }).collect();
         Ok(recs)
     })
@@ -1167,7 +1220,7 @@ pub extern "C" fn dns_resolve_ptr(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "PTR", |r| async move {
         let res = r.lookup(host, RecordType::PTR).await?;
         let recs: Vec<String> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_ptr()).map(|c| c.0.to_string())
+            rec.data().as_ptr().map(|c| c.0.to_string())
         }).collect();
         Ok(recs)
     })
@@ -1191,7 +1244,7 @@ pub extern "C" fn dns_resolve_soa(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "SOA", |r| async move {
         let res = r.lookup(host, RecordType::SOA).await?;
         let recs: Vec<SoaRecord> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_soa()).map(|soa| SoaRecord {
+            rec.data().as_soa().map(|soa| SoaRecord {
                 nsname: soa.mname().to_string(),
                 hostmaster: soa.rname().to_string(),
                 serial: soa.serial(),
@@ -1203,7 +1256,7 @@ pub extern "C" fn dns_resolve_soa(id: i32, host: *const c_char) -> DnsResult {
             })
         }).collect();
         if recs.is_empty() {
-             return Err(hickory_resolver::error::ResolveError::from("Has no SOA record"));
+             return Err(hickory_resolver::ResolveError::from("Has no SOA record"));
         }
         Ok(recs[0].clone())
     })
@@ -1224,7 +1277,7 @@ pub extern "C" fn dns_resolve_srv(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "SRV", |r| async move {
         let res = r.lookup(host, RecordType::SRV).await?;
         let recs: Vec<SrvRecord> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_srv()).map(|srv| SrvRecord {
+            rec.data().as_srv().map(|srv| SrvRecord {
                 priority: srv.priority(),
                 weight: srv.weight(),
                 port: srv.port(),
@@ -1253,7 +1306,7 @@ pub extern "C" fn dns_resolve_naptr(id: i32, host: *const c_char) -> DnsResult {
     resolve_helper(id, Some(&host_copy), "NAPTR", |r| async move {
         let res = r.lookup(host, RecordType::NAPTR).await?;
         let recs: Vec<NaptrRecord> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_naptr()).map(|naptr| NaptrRecord {
+            rec.data().as_naptr().map(|naptr| NaptrRecord {
                 order: naptr.order(),
                 preference: naptr.preference(),
                 flags: String::from_utf8_lossy(naptr.flags()).into_owned(),
@@ -1275,13 +1328,14 @@ struct CaaRecord {
     ttl: u32,
 }
 #[no_mangle]
+#[allow(deprecated)]
 pub extern "C" fn dns_resolve_caa(id: i32, host: *const c_char) -> DnsResult {
     let host = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
     let host_copy = host.clone();
     resolve_helper(id, Some(&host_copy), "CAA", |r| async move {
         let res = r.lookup(host, RecordType::CAA).await?;
         let recs: Vec<CaaRecord> = res.record_iter().filter_map(|rec| {
-            rec.data().and_then(|d| d.as_caa()).map(|caa| {
+            rec.data().as_caa().map(|caa| {
                 let pair = caa.tag();
                 let val = format!("{}", caa.value());
                 let tag_str = match pair {
@@ -1341,28 +1395,29 @@ enum AnyRecord {
 }
 
 #[no_mangle]
+#[allow(deprecated)]
 pub extern "C" fn dns_resolve_any(id: i32, host: *const c_char) -> DnsResult {
     let host = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
     let host_owned = host.clone();
     resolve_helper(id, Some(&host), "ANY", |r| async move {
         let res = r.lookup(host_owned, RecordType::ANY).await?;
         let recs: Vec<AnyRecord> = res.record_iter().filter_map(|rec| {
-            if let Some(a) = rec.data().and_then(|d| d.as_a()) {
+            if let Some(a) = rec.data().as_a() {
                 Some(AnyRecord::A { address: a.to_string(), ttl: rec.ttl() })
-            } else if let Some(aaaa) = rec.data().and_then(|d| d.as_aaaa()) {
+            } else if let Some(aaaa) = rec.data().as_aaaa() {
                 Some(AnyRecord::AAAA { address: aaaa.to_string(), ttl: rec.ttl() })
-            } else if let Some(mx) = rec.data().and_then(|d| d.as_mx()) {
+            } else if let Some(mx) = rec.data().as_mx() {
                 Some(AnyRecord::MX { exchange: mx.exchange().to_string(), priority: mx.preference(), ttl: rec.ttl() })
-            } else if let Some(txt) = rec.data().and_then(|d| d.as_txt()) {
+            } else if let Some(txt) = rec.data().as_txt() {
                 Some(AnyRecord::TXT { 
                     entries: txt.txt_data().iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect(),
                     ttl: rec.ttl() 
                 })
-            } else if let Some(ns) = rec.data().and_then(|d| d.as_ns()) {
+            } else if let Some(ns) = rec.data().as_ns() {
                 Some(AnyRecord::NS { value: ns.0.to_string(), ttl: rec.ttl() })
-            } else if let Some(cname) = rec.data().and_then(|d| d.as_cname()) {
+            } else if let Some(cname) = rec.data().as_cname() {
                 Some(AnyRecord::CNAME { value: cname.0.to_string(), ttl: rec.ttl() })
-            } else if let Some(soa) = rec.data().and_then(|d| d.as_soa()) {
+            } else if let Some(soa) = rec.data().as_soa() {
                 Some(AnyRecord::SOA {
                     nsname: soa.mname().to_string(),
                     hostmaster: soa.rname().to_string(),
@@ -1373,7 +1428,7 @@ pub extern "C" fn dns_resolve_any(id: i32, host: *const c_char) -> DnsResult {
                     minttl: soa.minimum(),
                     ttl: rec.ttl()
                 })
-            } else if let Some(srv) = rec.data().and_then(|d| d.as_srv()) {
+            } else if let Some(srv) = rec.data().as_srv() {
                 Some(AnyRecord::SRV {
                     priority: srv.priority(),
                     weight: srv.weight(),
@@ -1381,7 +1436,7 @@ pub extern "C" fn dns_resolve_any(id: i32, host: *const c_char) -> DnsResult {
                     name: srv.target().to_string(),
                     ttl: rec.ttl()
                 })
-            } else if let Some(caa) = rec.data().and_then(|d| d.as_caa()) {
+            } else if let Some(caa) = rec.data().as_caa() {
                 // Determine tag/value string
                 let pair = caa.tag(); // enum Property
                 let val = format!("{}", caa.value());
@@ -1397,9 +1452,9 @@ pub extern "C" fn dns_resolve_any(id: i32, host: *const c_char) -> DnsResult {
                     value: val,
                     ttl: rec.ttl()
                 })
-            } else if let Some(ptr) = rec.data().and_then(|d| d.as_ptr()) {
+            } else if let Some(ptr) = rec.data().as_ptr() {
                 Some(AnyRecord::PTR { value: ptr.0.to_string(), ttl: rec.ttl() })
-            } else if let Some(naptr) = rec.data().and_then(|d| d.as_naptr()) {
+            } else if let Some(naptr) = rec.data().as_naptr() {
                 Some(AnyRecord::NAPTR {
                     order: naptr.order(),
                     preference: naptr.preference(),
@@ -1409,7 +1464,7 @@ pub extern "C" fn dns_resolve_any(id: i32, host: *const c_char) -> DnsResult {
                     replacement: naptr.replacement().to_string(),
                     ttl: rec.ttl()
                 })
-            } else if let Some(tlsa) = rec.data().and_then(|d| d.as_tlsa()) {
+            } else if let Some(tlsa) = rec.data().as_tlsa() {
                 Some(AnyRecord::TLSA {
                      usage: tlsa.cert_usage().into(),
                      selector: tlsa.selector().into(),
@@ -1441,9 +1496,9 @@ pub extern "C" fn dns_lookup_sync(hostname: *const c_char, family: c_int) -> Dns
         let filtered: Vec<String> = res.record_iter()
             .filter_map(|rec| {
                 if family == 6 {
-                    rec.data().and_then(|d| d.as_aaaa()).map(|aaaa| aaaa.to_string())
+                    rec.data().as_aaaa().map(|aaaa| aaaa.to_string())
                 } else {
-                    rec.data().and_then(|d| d.as_a()).map(|a| a.to_string())
+                    rec.data().as_a().map(|a| a.to_string())
                 }
             })
             .collect();
