@@ -4,7 +4,7 @@
 
 [![license](https://img.shields.io/badge/license-ISC-blue.svg)](https://github.com/iwater/rn-http-server/blob/main/LICENSE)
 [![platform](https://img.shields.io/badge/platform-ios%20%7C%20android-lightgrey.svg)]()
-[![compatibility](https://img.shields.io/badge/Node.js-100%25%20dns-green.svg)]()
+[![compatibility](https://img.shields.io/badge/Node.js-dns%20API-green.svg)]()
 [中文文档](./README_zh.md)
 
 ---
@@ -70,7 +70,7 @@ const { address, family } = await dns.promises.lookup('google.com');
 const addresses = await dns.promises.resolve4('example.com');
 ```
 
-### 2. Encrypted DNS Configuration
+### 2. DNS Server Configuration
 
 ```typescript
 // Configure DoH with custom path
@@ -81,6 +81,9 @@ dns.setServers(['tls://dns.google']);
 
 // Hybrid configuration (Load balancing or failover)
 dns.setServers(['quic://dns.nextdns.io', '8.8.8.8']);
+
+// Plain DNS over TCP / UDP is also supported
+dns.setServers(['tcp://8.8.8.8', 'udp://1.1.1.1']);
 ```
 
 ### 3. Global Native Interception
@@ -106,7 +109,8 @@ import dns, { CachePolicy } from 'react-native-nitro-dns';
 dns.setCacheSize(1000);
 
 // Set global cache policy to Stale-While-Revalidate (SWR)
-// Serves stale data immediately while refreshing in background
+// Returns cached/stale data during the stale grace window; a fresh lookup
+// happens after the grace window expires (no background refresh is scheduled).
 dns.setCachePolicy(CachePolicy.StaleWhileRevalidate, 86400); // 1 day grace
 ```
 
@@ -118,27 +122,46 @@ dns.setCachePolicy(CachePolicy.StaleWhileRevalidate, 86400); // 1 day grace
 
 | Method | Description | Return Value | Advanced |
 | :--- | :--- | :--- | :--- |
-| `lookup` | Resolves a hostname | `{address, family}` | Supports `all`, `verbatim`, `family` via `options` |
+| `lookup` | Resolves a hostname | `{address, family}` / `LookupAddress[]` | Supports `all`, `verbatim`, `family`, `order` via `options`; `hints` is accepted for Node compatibility but currently ignored |
+| `lookupService` | Reverse lookup for IP/Port | `{hostname, service}` | - |
+| `resolve` | Generic resolver | Record type depends on `rrtype` | Defaults to `A` |
 | `resolve4` | Resolves IPv4 addresses | `string[]` | Set `{ttl: true}` for `[{address, ttl}]` |
 | `resolve6` | Resolves IPv6 addresses | `string[]` | Set `{ttl: true}` for `[{address, ttl}]` |
+| `resolveAny` | Resolves any record type | `AnyRecord[]` | - |
+| `resolveCaa` | Resolves CA authorization records | `CaaRecord[]` | - |
+| `resolveCname` | Resolves canonical name records | `string[]` | - |
 | `resolveMx` | Resolves Mail Exchange records | `{exchange, priority}[]` | - |
+| `resolveNaptr` | Resolves name authority pointer records | `NaptrRecord[]` | - |
+| `resolveNs` | Resolves name server records | `string[]` | - |
+| `resolvePtr` | Resolves pointer records | `string[]` | - |
+| `resolveSoa` | Resolves start of authority records | `SoaRecord` | - |
+| `resolveSrv` | Resolves service records | `SrvRecord[]` | - |
 | `resolveTxt` | Resolves Text records | `string[][]` | - |
-| `resolveTlsa` | Resolves DANE fingerprints | `TLSA[]` | - |
-| `lookupService` | Reverse lookup for IP/Port | `{hostname, service}` | - |
-| `clearCache` | Clears all DNS caches | `void` | - |
-| `setCacheSize` | Sets global cache size | `void` | Default is 32 |
-| `setCachePolicy`| Sets global cache strategy | `void` | Supports SWR/SIE policies |
+| `resolveTlsa` | Resolves DANE fingerprints | `TlsaRecord[]` | - |
+| `reverse` | Reverse DNS lookup | `string[]` | - |
+| `getServers` | Gets global DNS servers | `string[]` | - |
+| `setServers` | Sets global DNS servers | `void` | Supports DoH/DoT/DoQ/TCP/UDP, split-DNS, `system`, and `#hostname` SNI |
+| `getDefaultResultOrder` | Gets the default `lookup` order | `ResultOrder` | - |
+| `setDefaultResultOrder` | Sets the default `lookup` order | `void` | `'verbatim' \| 'ipv4first' \| 'ipv6first'` |
+| `clearCache` | Clears all DNS caches | `Promise<void>` | - |
+| `setCacheSize` | Sets global cache size | `Promise<void>` | Default is 32 |
+| `setCachePolicy`| Sets global cache strategy | `Promise<void>` | Supports SWR/SIE policies |
+| `Resolver` | Promise-based resolver class | `ResolverPromises` | `new dns.promises.Resolver(options)` |
+
+The default export also exposes the callback-style APIs (`lookup`, `lookupService`, `resolve*`, `reverse`, `getServers`, `setServers`, `setDefaultResultOrder`, `getDefaultResultOrder`) and the custom helpers `setNativeInterceptionEnabled`, `setVerbose`, `clearCache`, `setCacheSize`, and `setCachePolicy`.
 
 ### Constants
 
-Standard Node.js constants for `lookup` hints:
+The module exports the following Node.js compatibility constants for `lookup`:
 - `ADDRCONFIG`
 - `V4MAPPED`
 - `ALL`
 
+> `hints` is accepted in `LookupOptions` for API compatibility, but the current native `lookup` implementation only applies `family` and the `order`/`verbatim` sorting options.
+
 ---
 
-### 4. Domain Routing (dnsmasq Style)
+### Domain Routing (dnsmasq Style)
 
 Route specific domains to specific servers while using defaults for others.
 
@@ -152,7 +175,7 @@ dns.setServers([
 ]);
 ```
 
-### 5. System DNS Fallback (`system`)
+### System DNS Fallback (`system`)
 
 Use the `system` keyword to refer to the device's original DNS configuration. This is useful for VPN/Intranet routing.
 
@@ -172,14 +195,16 @@ dns.setServers([
 If you need isolated DNS configurations (e.g., for different environments):
 
 ```typescript
-const customResolver = new dns.Resolver({
+const customResolver = new dns.promises.Resolver({
+  servers: ['1.1.1.1'],
   timeout: 3000,   // ms
   tries: 2,        // retry attempts
   cacheSize: 500   // instance-specific cache capacity
 });
-customResolver.setServers(['1.1.1.1']);
-const ips = await customResolver.promises.resolve4('github.com');
+const ips = await customResolver.resolve4('github.com');
 ```
+
+For callback-style usage, use `new dns.Resolver(options)` and pass a callback to `resolve4()`. Supplying `servers` in the constructor is the most reliable way to configure an isolated resolver; `setServers()` on an existing promise resolver rebuilds the native resolver, and the current `resolve4()`/`resolve6()` promise methods may continue using the previous native handle.
 
 ### Bootstrap IP / SNI Override
 
@@ -197,14 +222,29 @@ dns.setServers(['tls://223.5.5.5#dns.alidns.com']);
 
 ### Caching Policies
 
-The `CachePolicy` enum defines how the internal and background caches behave:
+The `CachePolicy` enum defines how the internal resolver cache and the secondary stale cache behave:
 
 | Policy | Description |
 | :--- | :--- |
-| `FollowDnsTtl` (0) | Default. Strictly follows the TTL returned by DNS servers. |
+| `FollowDnsTtl` (0) | Default. Uses the underlying resolver cache, which follows the TTL returned by DNS servers. |
 | `Bypass` (1) | Disables all caching; every request hits the network. |
-| `StaleWhileRevalidate` (2) | Returns stale data immediately if available while fetching fresh data in the background (refreshed on subsequent calls). |
-| `StaleIfError` (3) | Returns stale data if the DNS server is unreachable or returns an error. |
+| `StaleWhileRevalidate` (2) | Returns cached data during the fresh window and stale data during the stale grace window. When the grace window expires, the next request performs a fresh lookup. The current implementation does not schedule a background refresh. |
+| `StaleIfError` (3) | Returns stale data if the DNS server is unreachable or returns an error, as long as the entry is still within the stale grace window. |
+
+> The SWR/SIE secondary cache uses a fixed 60-second fresh window before the configured stale grace period; the underlying resolver cache still follows DNS TTLs for normal queries.
+
+---
+
+## ⚠️ Compatibility Notes
+
+- `dns.lookup()` accepts `hints` for Node.js API compatibility, but the native lookup only applies `family` (plus `order`/`verbatim` sorting).
+- `Resolver.cancel()` is currently a no-op; outstanding callbacks are not cancelled with `ECANCELLED`.
+- `Resolver` accepts `maxTimeout` for Node.js API compatibility, but the underlying resolver does not apply it.
+- `Resolver.setLocalAddress()` currently requires an explicit IPv4 address; the IPv6 address is optional.
+- DNS errors are normalized to Node.js-style codes such as `ENOTFOUND`, `ENODATA`, `ETIMEOUT`, and `ECONNREFUSED`.
+- Trailing dots are stripped from returned domain-name records (`CNAME`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `NAPTR`, etc.).
+- `lookup()` returns IPv4/IPv6 literals directly without a native DNS query.
+- `setVerbose(true)` enables native tracing once; calling `setVerbose(false)` afterwards does not remove the installed tracing subscriber.
 
 ---
 

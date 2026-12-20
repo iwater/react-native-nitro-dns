@@ -3,6 +3,7 @@ import { type HybridObject } from 'react-native-nitro-modules'
 export interface NitroResolver extends HybridObject<{ ios: 'swift', android: 'kotlin' }> {
     /**
      * Cancel all outstanding DNS queries made by this resolver.
+     * Note: cancellation is not implemented in the native layer yet; this is currently a no-op.
      */
     cancel(): void
 

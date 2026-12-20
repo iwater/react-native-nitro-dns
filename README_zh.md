@@ -4,7 +4,7 @@
 
 [![license](https://img.shields.io/badge/license-ISC-blue.svg)](https://github.com/iwater/rn-http-server/blob/main/LICENSE)
 [![platform](https://img.shields.io/badge/platform-ios%20%7C%20android-lightgrey.svg)]()
-[![compatibility](https://img.shields.io/badge/Node.js-100%25%20dns-green.svg)]()
+[![compatibility](https://img.shields.io/badge/Node.js-dns%20API-green.svg)]()
 
 ---
 
@@ -69,7 +69,7 @@ const { address, family } = await dns.promises.lookup('google.com');
 const addresses = await dns.promises.resolve4('example.com');
 ```
 
-### 2. 配置加密 DNS
+### 2. DNS 服务器配置
 
 ```typescript
 // 配置 DoH (带有自定义路径)
@@ -80,6 +80,9 @@ dns.setServers(['tls://dns.google']);
 
 // 配置多种协议混合 (会自动负载均衡或按顺序尝试)
 dns.setServers(['quic://dns.nextdns.io', '8.8.8.8']);
+
+// 也支持基于 TCP / UDP 的普通 DNS
+dns.setServers(['tcp://8.8.8.8', 'udp://1.1.1.1']);
 ```
 
 ### 3. 全局流量拦截 (原生层)
@@ -105,7 +108,8 @@ import dns, { CachePolicy } from 'react-native-nitro-dns';
 dns.setCacheSize(1000);
 
 // 设置全局缓存策略为 SWR (过期重新验证)
-// 如果存在过期数据则立即返回，并在后台异步刷新结果
+// 在新鲜期/过期宽限期内直接返回缓存数据；宽限期到期后的下一次请求才重新解析
+// 当前实现不会在后台主动刷新
 dns.setCachePolicy(CachePolicy.StaleWhileRevalidate, 86400); // 1天过期宽限期
 ```
 
@@ -115,29 +119,48 @@ dns.setCachePolicy(CachePolicy.StaleWhileRevalidate, 86400); // 1天过期宽限
 
 ### `dns.promises` 高级 API
 
-| 方法 | 参数说明 | 默认返回值 | 进阶用法 |
+| 方法 | 参数说明 | 返回值 | 进阶用法 |
 | :--- | :--- | :--- | :--- |
-| `lookup` | `hostname, options?` | `{address, family}` | `options` 支持 `all`, `verbatim`, `family` |
+| `lookup` | `hostname, options?` | `{address, family}` / `LookupAddress[]` | `options` 支持 `all`, `verbatim`, `family`, `order`；`hints` 为 Node 兼容参数，当前未实际生效 |
+| `lookupService` | `address, port` | `{hostname, service}` | 根据 IP 端口查主机名 |
+| `resolve` | `hostname, rrtype?` | 随 `rrtype` 变化 | 默认 `A` |
 | `resolve4` | `hostname, options?` | `string[]` | 传 `{ttl: true}` 可获取 `[{address, ttl}]` |
 | `resolve6` | `hostname, options?` | `string[]` | 传 `{ttl: true}` 可获取 `[{address, ttl}]` |
+| `resolveAny` | `hostname` | `AnyRecord[]` | 解析任意记录类型 |
+| `resolveCaa` | `hostname` | `CaaRecord[]` | 解析 CA 授权记录 |
+| `resolveCname` | `hostname` | `string[]` | 解析规范名称记录 |
 | `resolveMx` | `hostname` | `{exchange, priority}[]` | 解析邮件交换记录 |
+| `resolveNaptr` | `hostname` | `NaptrRecord[]` | 解析名称权威指针记录 |
+| `resolveNs` | `hostname` | `string[]` | 解析名称服务器记录 |
+| `resolvePtr` | `hostname` | `string[]` | 解析指针记录 |
+| `resolveSoa` | `hostname` | `SoaRecord` | 解析起始授权记录 |
+| `resolveSrv` | `hostname` | `SrvRecord[]` | 解析服务记录 |
 | `resolveTxt` | `hostname` | `string[][]` | 解析文本记录 |
-| `resolveTlsa` | `hostname` | `TLSA[]` | 解析 DANE 安全证书指纹 |
-| `lookupService` | `address, port` | `{hostname, service}` | 根据 IP 端口查主机名 |
-| `clearCache` | - | `void` | 清空所有 DNS 缓存 |
-| `setCacheSize` | `size: number` | `void` | 设置全局缓存容量 (默认 32) |
-| `setCachePolicy`| `policy, staleTtl` | `void` | 设置全局缓存策略 (支持 SWR/SIE) |
+| `resolveTlsa` | `hostname` | `TlsaRecord[]` | 解析 DANE 安全证书指纹 |
+| `reverse` | `ip` | `string[]` | 反向 DNS 查询 |
+| `getServers` | - | `string[]` | 获取全局 DNS 服务器 |
+| `setServers` | `servers: string[]` | `void` | 支持 DoH/DoT/DoQ/TCP/UDP、分流规则、`system` 和 `#hostname` SNI |
+| `getDefaultResultOrder` | - | `ResultOrder` | 获取 `lookup` 默认排序 |
+| `setDefaultResultOrder` | `order` | `void` | `'verbatim' \| 'ipv4first' \| 'ipv6first'` |
+| `clearCache` | - | `Promise<void>` | 清空所有 DNS 缓存 |
+| `setCacheSize` | `size: number` | `Promise<void>` | 设置全局缓存容量 (默认 32) |
+| `setCachePolicy`| `policy, staleTtl` | `Promise<void>` | 设置全局缓存策略 (支持 SWR/SIE) |
+| `Resolver` | `options?` | `ResolverPromises` | `new dns.promises.Resolver(options)` |
+
+默认导出同时提供回调风格 API（`lookup`、`lookupService`、`resolve*`、`reverse`、`getServers`、`setServers`、`setDefaultResultOrder`、`getDefaultResultOrder`）以及扩展方法 `setNativeInterceptionEnabled`、`setVerbose`、`clearCache`、`setCacheSize`、`setCachePolicy`。
 
 ### 常量支持
 
-模块导出了以下 Node.js 标准常量，用于 `lookup` 的 `hints`：
+模块导出了以下 Node.js 兼容常量：
 - `ADDRCONFIG`
 - `V4MAPPED`
 - `ALL`
 
+> `LookupOptions` 中的 `hints` 仅用于 API 兼容；当前原生 `lookup` 只应用 `family`，排序则由 `order`/`verbatim` 控制。
+
 ---
 
-### 4. 域名分流路由 (dnsmasq 风格)
+### 域名分流路由 (dnsmasq 风格)
 
 支持针对特定后缀的域名使用专门的解析服务器，其余域名使用默认服务器。
 
@@ -151,7 +174,7 @@ dns.setServers([
 ]);
 ```
 
-### 5. 指代系统 DNS (`system`)
+### 指代系统 DNS (`system`)
 
 在分流规则中，可以使用 `system` 关键字指代“系统原有的 DNS 配置”。这在需要让某些特定域名（如内部局域网域名）走系统解析，而普通流量走加密 DNS 时非常有用。
 
@@ -171,14 +194,16 @@ dns.setServers([
 如果你需要多个隔离的解析器（例如：一个用于调试，一个用于生产）：
 
 ```typescript
-const customResolver = new dns.Resolver({
+const customResolver = new dns.promises.Resolver({
+  servers: ['1.1.1.1'],
   timeout: 3000,   // 超时 (ms)
   tries: 2,        // 重试次数
   cacheSize: 500   // 该实例独享的缓存容量
 });
-customResolver.setServers(['1.1.1.1']);
-const ips = await customResolver.promises.resolve4('github.com');
+const ips = await customResolver.resolve4('github.com');
 ```
+
+回调风格可使用 `new dns.Resolver(options)` 并向 `resolve4()` 传入 callback。推荐通过构造函数传入 `servers` 来配置独立 Resolver；对已创建的 Promise Resolver 调用 `setServers()` 会重建原生 resolver，当前 `resolve4()`/`resolve6()` 可能仍使用旧的 native handle。
 
 ### Bootstrap IP / SNI 覆盖 (高级防劫持)
 
@@ -196,14 +221,29 @@ dns.setServers(['tls://223.5.5.5#dns.alidns.com']);
 
 ### 缓存策略说明
 
-`CachePolicy` 枚举定义了内部缓存与后台缓存的行为模式：
+`CachePolicy` 枚举定义了内部缓存与二级缓存的行为模式：
 
 | 策略 | 说明 |
 | :--- | :--- |
-| `FollowDnsTtl` (0) | **默认值**。严格遵循 DNS 服务器返回的 TTL 时间。 |
+| `FollowDnsTtl` (0) | **默认值**。使用底层 resolver 缓存，遵循 DNS 服务器返回的 TTL 时间。 |
 | `Bypass` (1) | 禁用所有缓存，每次解析都将发起网络请求。 |
-| `StaleWhileRevalidate` (2) | **SWR**。如果缓存已过期但仍在宽限期内，立即返回过期数据并在后台异步刷新，刷新结果将在下次调用时生效。 |
-| `StaleIfError` (3) | **SIE**。如果 DNS 请求失败或超时，且缓存中存在过期数据（在宽限期内），则返回该过期数据作为兜底。 |
+| `StaleWhileRevalidate` (2) | **SWR**。在新鲜期和过期宽限期内直接返回缓存/过期数据；宽限期到期后的下一次请求才重新解析。当前实现不会在后台主动刷新。 |
+| `StaleIfError` (3) | **SIE**。如果 DNS 请求失败或超时，且缓存数据仍在过期宽限期内，则返回该过期数据作为兜底。 |
+
+> SWR/SIE 二级缓存使用固定 60 秒的新鲜期，之后进入所配置的过期宽限期；普通解析仍由底层 resolver 缓存遵循 DNS TTL。
+
+---
+
+## ⚠️ Node.js 兼容说明
+
+- `dns.lookup()` 接受 `hints` 参数以保持 Node.js API 兼容，但原生 lookup 只应用 `family`（排序由 `order`/`verbatim` 控制）。
+- `Resolver.cancel()` 当前为空操作，未完成的回调不会被取消，也不会收到 `ECANCELLED`。
+- `Resolver` 接受 `maxTimeout` 以保持 Node.js API 兼容，但底层 resolver 未应用该参数。
+- `Resolver.setLocalAddress()` 当前要求显式传入 IPv4 地址，IPv6 地址可选。
+- DNS 错误会归一化为 Node.js 风格错误码，如 `ENOTFOUND`、`ENODATA`、`ETIMEOUT`、`ECONNREFUSED`。
+- 返回的域名记录会去掉末尾的点（如 `CNAME`、`MX`、`NS`、`PTR`、`SOA`、`SRV`、`NAPTR` 等）。
+- `lookup()` 对 IPv4/IPv6 字面量直接返回，不发起原生 DNS 查询。
+- `setVerbose(true)` 只会启用一次原生日志订阅；之后再调用 `setVerbose(false)` 不会移除已安装的 tracing subscriber。
 
 ---
 
