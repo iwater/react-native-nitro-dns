@@ -165,3 +165,52 @@ test('setServers accepts split-DNS specs with bare IP targets', () => {
     (err) => err instanceof Error && err.code === 'ERR_INVALID_IP_ADDRESS'
   );
 });
+
+test('promises.Resolver resolve4/resolve6 use the new handle after setServers triggers recreate', async () => {
+  const prevCreateResolver = mockNitroDns.createResolver;
+  let nextHandleId = 0;
+
+  const makeMockHandle = (servers) => {
+    const id = ++nextHandleId;
+    const tag = servers[0];
+    return {
+      resolveipv4: async () => JSON.stringify([{ address: tag, ttl: 60 }]),
+      resolveipv6: async () => JSON.stringify([{ address: `::${id}`, ttl: 60 }]),
+      resolveAny: async () => JSON.stringify([{ type: 'A', address: tag, ttl: 60 }]),
+      getServers: () => JSON.stringify(servers),
+      setServers: () => {
+        throw new Error('setServers is not supported on Resolver instances yet');
+      },
+      cancel: () => {},
+      clearCache: () => {},
+      setLocalAddress: () => {},
+    };
+  };
+
+  mockNitroDns.createResolver = (configJson) => {
+    const cfg = configJson ? JSON.parse(configJson) : {};
+    return makeMockHandle(cfg.servers || ['8.8.8.8']);
+  };
+
+  try {
+    const resolver = new dns.promises.Resolver();
+    assert.deepEqual(await resolver.resolve4('example.com'), ['8.8.8.8']);
+    assert.deepEqual(await resolver.resolve6('example.com'), ['::1']);
+
+    resolver.setServers(['9.9.9.9']);
+    assert.equal(nextHandleId, 2);
+    assert.deepEqual(await resolver.resolve4('example.com'), ['9.9.9.9']);
+    assert.deepEqual(await resolver.resolve6('example.com'), ['::2']);
+    assert.deepEqual(await resolver.resolveAny('example.com'), [{ type: 'A', address: '9.9.9.9', ttl: 60 }]);
+
+    // Also verify when wrapping an existing callback Resolver whose setServers is called externally
+    const cbResolver = new dns.Resolver();
+    const wrapped = new dns.promises.Resolver(cbResolver);
+    cbResolver.setServers(['1.0.0.1']);
+    assert.equal(nextHandleId, 4);
+    assert.deepEqual(await wrapped.resolve4('example.com'), ['1.0.0.1']);
+    assert.deepEqual(await wrapped.resolve6('example.com'), ['::4']);
+  } finally {
+    mockNitroDns.createResolver = prevCreateResolver;
+  }
+});

@@ -1124,15 +1124,12 @@ async function handlePromiseIp(fn: (h: string) => Promise<string>, host: string,
 const _promiseResolverMap = new WeakMap<ResolverPromises, Resolver>();
 
 export class ResolverPromises {
-    private _handle: NitroResolver;
-
     constructor(...args: [(Resolver | ResolverOptions)?]) {
         const resolverOrOptions = args[0];
         const r = resolverOrOptions instanceof Resolver
             ? resolverOrOptions
             : new Resolver(resolverOrOptions);
         _promiseResolverMap.set(this, r);
-        this._handle = _resolverHandleMap.get(r)!;
     }
 
     getServers(): string[] { return _promiseResolverMap.get(this)!.getServers(); }
@@ -1160,14 +1157,16 @@ export class ResolverPromises {
     resolve4(hostname: string, options: ResolveWithTtlOptions): Promise<RecordWithTtl[]>;
     resolve4(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]>;
     resolve4(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]> {
-        return handlePromiseIp((h) => this._handle.resolveipv4(h), hostname, options, 'queryA');
+        const handle = _resolverHandleMap.get(_promiseResolverMap.get(this)!)!;
+        return handlePromiseIp((h) => handle.resolveipv4(h), hostname, options, 'queryA');
     }
 
     resolve6(hostname: string): Promise<string[]>;
     resolve6(hostname: string, options: ResolveWithTtlOptions): Promise<RecordWithTtl[]>;
     resolve6(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]>;
     resolve6(hostname: string, options?: ResolveOptions): Promise<string[] | RecordWithTtl[]> {
-        return handlePromiseIp((h) => this._handle.resolveipv6(h), hostname, options, 'queryAaaa');
+        const handle = _resolverHandleMap.get(_promiseResolverMap.get(this)!)!;
+        return handlePromiseIp((h) => handle.resolveipv6(h), hostname, options, 'queryAaaa');
     }
 
     resolveAny(hostname: string): Promise<AnyRecord[]> { const r = _promiseResolverMap.get(this)!; return new Promise((res, rej) => r.resolveAny(hostname, (e, d) => e ? rej(e) : res(d))); }
