@@ -46,7 +46,7 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     echo "📱 Building iOS libraries..."
     mkdir -p target/xcframework
     
-    IOS_TARGETS=("x86_64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-ios")
+    IOS_TARGETS=("x86_64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-ios" "x86_64-apple-ios-macabi" "aarch64-apple-ios-macabi")
     
     for target in "${IOS_TARGETS[@]}"; do
         echo "  Building for $target..."
@@ -73,6 +73,14 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     mkdir -p target/universal/ios-device
     cp target/aarch64-apple-ios/release/librust_c_dns.dylib \
        target/universal/ios-device/librust_c_dns.dylib
+
+    # Create Mac Catalyst dynamic library
+    echo "  Creating Mac Catalyst dynamic library..."
+    mkdir -p target/universal/ios-macabi
+    xcrun lipo -create \
+        target/x86_64-apple-ios-macabi/release/librust_c_dns.dylib \
+        target/aarch64-apple-ios-macabi/release/librust_c_dns.dylib \
+        -output target/universal/ios-macabi/librust_c_dns.dylib
        
     # Set correct install_name
     echo "  Setting install names..."
@@ -80,14 +88,17 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
         target/universal/ios-sim/librust_c_dns.dylib
     install_name_tool -id @rpath/RNDns.framework/RNDns \
         target/universal/ios-device/librust_c_dns.dylib
+    install_name_tool -id @rpath/RNDns.framework/Versions/A/RNDns \
+        target/universal/ios-macabi/librust_c_dns.dylib
         
     # Create Framework structure
     echo "  Creating Framework structure..."
     FRAMEWORK_SIM="target/universal/ios-sim/RNDns.framework"
     FRAMEWORK_DEVICE="target/universal/ios-device/RNDns.framework"
+    FRAMEWORK_MACABI="target/universal/ios-macabi/RNDns.framework"
     
     # Clean old Framework
-    rm -rf "$FRAMEWORK_SIM" "$FRAMEWORK_DEVICE"
+    rm -rf "$FRAMEWORK_SIM" "$FRAMEWORK_DEVICE" "$FRAMEWORK_MACABI"
     
     # Create Simulator Framework
     mkdir -p "$FRAMEWORK_SIM/Headers"
@@ -98,6 +109,20 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     mkdir -p "$FRAMEWORK_DEVICE/Headers"
     cp target/universal/ios-device/librust_c_dns.dylib "$FRAMEWORK_DEVICE/RNDns"
     cp include/*.h "$FRAMEWORK_DEVICE/Headers/"
+
+    # Create Mac Catalyst Framework (macOS deep bundle)
+    mkdir -p "$FRAMEWORK_MACABI/Versions/A/Headers"
+    mkdir -p "$FRAMEWORK_MACABI/Versions/A/Resources"
+    cp target/universal/ios-macabi/librust_c_dns.dylib "$FRAMEWORK_MACABI/Versions/A/RNDns"
+    cp include/*.h "$FRAMEWORK_MACABI/Versions/A/Headers/"
+    pushd "$FRAMEWORK_MACABI/Versions" > /dev/null
+    ln -s "A" "Current"
+    popd > /dev/null
+    pushd "$FRAMEWORK_MACABI" > /dev/null
+    ln -s "Versions/Current/Headers" "Headers"
+    ln -s "Versions/Current/Resources" "Resources"
+    ln -s "Versions/Current/RNDns" "RNDns"
+    popd > /dev/null
     
     # Create Info.plist for Frameworks
     cat > "$FRAMEWORK_SIM/Info.plist" << 'PLIST'
@@ -123,6 +148,7 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
 </plist>
 PLIST
     cp "$FRAMEWORK_SIM/Info.plist" "$FRAMEWORK_DEVICE/Info.plist"
+    cp "$FRAMEWORK_SIM/Info.plist" "$FRAMEWORK_MACABI/Versions/A/Resources/Info.plist"
     
     # Generate XCFramework
     echo "  Creating XCFramework..."
@@ -131,6 +157,7 @@ PLIST
     xcodebuild -create-xcframework \
         -framework "$FRAMEWORK_SIM" \
         -framework "$FRAMEWORK_DEVICE" \
+        -framework "$FRAMEWORK_MACABI" \
         -output target/xcframework/RNDns.xcframework
     
     if [ $? -eq 0 ]; then

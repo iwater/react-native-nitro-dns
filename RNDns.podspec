@@ -24,6 +24,13 @@ Pod::Spec.new do |s|
   # Link the Rust dynamic framework
   s.vendored_frameworks = "ios/Frameworks/RNDns.xcframework"
 
+  s.prepare_command = <<-CMD
+    # Remove macOS AppleDouble (._*) resource fork files that break codesign if extracted from a tarball.
+    if [ -d "ios/Frameworks/RNDns.xcframework" ]; then
+      find "ios/Frameworks/RNDns.xcframework" -name "._*" -delete
+    fi
+  CMD
+
   s.pod_target_xcconfig = {
     "HEADER_SEARCH_PATHS" => [
       "\"$(PODS_ROOT)/react-native-nitro-modules/ios\"",
